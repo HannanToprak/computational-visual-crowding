@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environment & Jupyter
+.env
+.venv
+env/
+venv/
+.ipynb_checkpoints
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PyTorch & Weights (büyük model dosyaları)
+*.pt
+*.pth
+*.ckpt
+*.bin
+
+# Veri kümeleri ve zip arşivleri
+*.zip
+*.tar.gz
+data/
+datasets/
+canvas_stimuli/
+
+# IDE
+.vscode/
+.idea/
