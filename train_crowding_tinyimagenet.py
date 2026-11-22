@@ -87,6 +87,7 @@ def get_args():
     # Training Acceleration (AMP & cuDNN)
     p.add_argument("--amp", action="store_true", default=True, help="Enable Automatic Mixed Precision (AMP) on CUDA (default: True)")
     p.add_argument("--no_amp", dest="amp", action="store_false", help="Disable Automatic Mixed Precision (AMP)")
+    p.add_argument("--save_predictions", action="store_true", default=True, help="Save detailed predictions (class names, confidences, errors) to predictions_test.json")
 
     return p.parse_args()
 
@@ -255,10 +256,12 @@ def train_one_epoch(model, loader, opt, device, scaler=None, use_amp=False, batc
 
 
 @torch.no_grad()
-def eval_acc(model, loader, device, use_amp=False):
+def eval_acc(model, loader, device, use_amp=False, return_details=False):
     model.eval()
     acc_sum, n = 0.0, 0
     dev_type = device.type if hasattr(device, "type") else "cuda"
+    all_preds, all_targets, all_confs = [], [], []
+
     for x, y in loader:
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
@@ -267,6 +270,23 @@ def eval_acc(model, loader, device, use_amp=False):
         b = x.size(0)
         acc_sum += accuracy_from_logits(logits, y) * b
         n += b
+
+        if return_details:
+            probs = torch.softmax(logits, dim=1)
+            confs, preds = torch.max(probs, dim=1)
+            all_preds.extend(preds.cpu().tolist())
+            all_targets.extend(y.cpu().tolist())
+            all_confs.extend(confs.cpu().tolist())
+
+    if return_details:
+        details = {
+            "predictions": all_preds,
+            "targets": all_targets,
+            "confidences": all_confs,
+            "correct": [p == t for p, t in zip(all_preds, all_targets)],
+        }
+        return acc_sum / n, details
+
     return acc_sum / n
 
 
@@ -665,18 +685,46 @@ def main():
     # 1. Evaluate with final model weights (Last Epoch)
     test_acc_last = eval_acc(model, te, device, use_amp=use_amp)
 
-    # 2. Evaluate with best validation checkpoint (Best Val)
+    # 2. Evaluate with best validation checkpoint (Best Val) and extract detailed predictions
     test_acc_best = test_acc_last
+    test_details = None
     if os.path.exists(best_path):
         ckpt_best = safe_torch_load(best_path, map_location=device)
         model.load_state_dict(ckpt_best["state_dict"])
-        test_acc_best = eval_acc(model, te, device, use_amp=use_amp)
+        test_acc_best, test_details = eval_acc(model, te, device, use_amp=use_amp, return_details=True)
+    else:
+        test_acc_last, test_details = eval_acc(model, te, device, use_amp=use_amp, return_details=True)
 
     print("\n" + "=" * 60)
     print("🎯 FINAL TEST EVALUATION RESULTS:")
     print(f"  • Test Acc (Best Val Checkpoint): {test_acc_best:.4f}")
     print(f"  • Test Acc (Last Epoch Weights):  {test_acc_last:.4f}")
     print("=" * 60 + "\n")
+
+    # Save detailed predictions per sample if requested
+    if getattr(args, "save_predictions", True) and test_details:
+        idx_to_class = {v: k for k, v in class_to_idx.items()}
+        formatted_predictions = []
+        for i, (pred_idx, true_idx, conf, corr) in enumerate(zip(
+            test_details["predictions"],
+            test_details["targets"],
+            test_details["confidences"],
+            test_details["correct"]
+        )):
+            formatted_predictions.append({
+                "sample_idx": i,
+                "true_class_idx": true_idx,
+                "true_class_name": idx_to_class.get(true_idx, str(true_idx)),
+                "predicted_class_idx": pred_idx,
+                "predicted_class_name": idx_to_class.get(pred_idx, str(pred_idx)),
+                "confidence": round(float(conf), 4),
+                "is_correct": bool(corr)
+            })
+
+        preds_path = os.path.join(run_path, "predictions_test.json")
+        with open(preds_path, "w") as f:
+            json.dump(formatted_predictions, f, indent=2)
+        print(f"📊 Detailed test predictions saved to: {preds_path}")
 
     summary = {
         "model": args.model,
