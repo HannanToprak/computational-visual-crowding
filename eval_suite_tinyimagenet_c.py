@@ -6,7 +6,7 @@ import urllib.request
 import tarfile
 
 from datasets_tinyimagenet import PreGeneratedCanvasDataset, SweepWrapper
-from models_tinyimagenet import VOneResNet18, BaselineResNet18, PureVOneResNet18
+from models_tinyimagenet import ALL_MODEL_CHOICES, build_model, normalize_model_name
 from utils_tinyimagenet import device_from_arg, ensure_dir, accuracy_from_logits
 
 def get_args():
@@ -18,10 +18,10 @@ def get_args():
     p.add_argument("--canvas", type=int, default=128)
     p.add_argument("--batch", type=int, default=128)
     p.add_argument(
-        "--model", 
-        type=str, 
-        required=True, 
-        choices=["baseline", "biomimetic_vone_resnet18", "pure_vone_resnet18"],
+        "--model",
+        type=str,
+        required=True,
+        choices=ALL_MODEL_CHOICES,
         help="Model architecture to use (must match checkpoint)"
     )
 
@@ -49,28 +49,22 @@ def has_sequential_head(state_dict):
     return False
 
 def load_model(ckpt, model_type, device):
-    print(f"\n🚀 LOADING MODEL: {model_type}")
+    canon = normalize_model_name(model_type)
+    print(f"\n🚀 LOADING MODEL: {canon}")
     train_args = ckpt.get("args", {})
     dropout_val = train_args.get("dropout", 0.0)
     num_classes = train_args.get("num_classes", 200) # Default for TinyImageNet
-    
+
     use_sequential = has_sequential_head(ckpt["state_dict"])
     effective_dropout = dropout_val if use_sequential else 0.0
 
-    if model_type == "biomimetic_vone_resnet18":
-        m = VOneResNet18(num_classes=num_classes, dropout=effective_dropout)
-    elif model_type == "pure_vone_resnet18":
-        m = PureVOneResNet18(num_classes=num_classes, dropout=effective_dropout)
-    elif model_type == "baseline":
-        m = BaselineResNet18(num_classes=num_classes, dropout=effective_dropout)
-    else:
-        raise ValueError(f"Unknown model type: {model_type}")
+    m = build_model(canon, num_classes=num_classes, dropout=effective_dropout, pretrained=False)
 
     if not use_sequential:
-        if model_type == "baseline":
+        if canon == "baseline":
             l = m.m.fc[1] if isinstance(m.m.fc, torch.nn.Sequential) else m.m.fc
             m.m.fc = torch.nn.Linear(l.in_features, l.out_features)
-        elif model_type in ["biomimetic_vone_resnet18", "pure_vone_resnet18"]:
+        else:
             l = m.resnet.m.fc[1] if isinstance(m.resnet.m.fc, torch.nn.Sequential) else m.resnet.m.fc
             m.resnet.m.fc = torch.nn.Linear(l.in_features, l.out_features)
 

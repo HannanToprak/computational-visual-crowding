@@ -17,8 +17,17 @@ from datasets_tinyimagenet import (
     build_shared_class_mapping,
     validate_splits,
     save_class_mapping,
+    detect_split_names,
 )
-from models_tinyimagenet import VOneResNet18, BaselineResNet18, PureVOneResNet18
+from models_tinyimagenet import (
+    ALL_MODEL_CHOICES,
+    normalize_model_name,
+    parse_ratio,
+    build_model,
+    configure_training_strategy,
+    print_trainable_summary,
+    set_frozen_modules_eval,
+)
 from stimuli_tinyimagenet import CurriculumTransform, BatchCurriculumTransform
 from utils_tinyimagenet import set_seed, device_from_arg, ensure_dir, accuracy_from_logits
 
@@ -29,9 +38,14 @@ SPLIT_TEST  = "test"
 ALL_SPLITS  = [SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST]
 
 
-def get_args():
+def get_args(argv=None):
     p = argparse.ArgumentParser(description="Train TinyImageNet models on Crowding Stimuli Dataset (Controlled Benchmark)")
-    p.add_argument("--model", choices=["biomimetic_vone_resnet18", "baseline", "pure_vone_resnet18"], default="baseline")
+    p.add_argument(
+        "--model",
+        choices=ALL_MODEL_CHOICES,
+        default="extended_vonenet",
+        help="Model architecture: extended_vonenet (formerly biomimetic_vone_resnet18), vonenet (formerly pure_vone_resnet18), cornet_s, baseline",
+    )
     p.add_argument("--root", default="/content/crowding_trainval_dataset", help="Root directory containing crowding dataset")
     p.add_argument("--orientation", choices=["vertical", "horizontal", "vertical_angled", "horizontal_angled"], default="vertical", help="Orientation subset (vertical / horizontal / vertical_angled / horizontal_angled)")
     p.add_argument("--canvas", type=int, default=128)
@@ -43,6 +57,9 @@ def get_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--label_smoothing", type=float, default=0.1)
+    p.add_argument("--num_workers", type=int, default=4, help="DataLoader worker processes (default: 4)")
+    p.add_argument("--no_pretrained", dest="pretrained", action="store_false", default=True,
+                   help="Do not download ImageNet pretrained weights for ResNet-18 backend (useful for offline smoke tests)")
 
     # Augmentation options (Spatial transforms removed to strictly preserve crowding geometry)
     p.add_argument("--augmentation", choices=["none", "photometric"], default="none",
@@ -54,17 +71,31 @@ def get_args():
     p.add_argument("--epochs_intermediate", type=int, default=40)
     p.add_argument("--epochs_mature", type=int, default=40)
     p.add_argument("--epochs_developing", type=int, default=0)
-    p.add_argument("--epochs_standard", type=int, default=120) 
+    p.add_argument("--epochs_standard", type=int, default=120)
 
     p.add_argument("--run_dir", default="runs_crowding_compare")
     p.add_argument("--no_subfolder", action="store_true", help="Write all checkpoints and outputs directly into --run_dir without creating a subfolder")
     p.add_argument("--no_timestamp", action="store_true", help="Do not append timestamp to subfolder name (fixed name per model/seed)")
-    
-    # Unfreeze strategy
+
+    # Unfreeze & Two-Step Fine-Tuning Strategy
+    p.add_argument(
+        "--finetune_strategy",
+        choices=["default", "v4_only", "v1_v2_v4"],
+        default="default",
+        help=(
+            "'default': legacy cortical+FC fine-tuning; "
+            "'v4_only': Strategy 1 Step 2 (ONLY V4 trained at low LR --v4_lr, standard mode); "
+            "'v1_v2_v4': Strategy 2 Step 2 (V4 at --v4_lr, V1 & V2 at --v4_lr * --early_lr_ratio; "
+            "Extended VOneNet V1 remains fixed Gabor; adapter/backbone/fc frozen; standard mode)."
+        ),
+    )
+    p.add_argument("--v4_lr", type=float, default=1e-4, help="Low learning rate for V4 in Step 2 strategies (default: 1e-4)")
+    p.add_argument("--early_lr_ratio", type=str, default="1/3",
+                   help="V1 & V2 LR ratio relative to V4 LR in 'v1_v2_v4' strategy (e.g. '1/2', '0.5', '1/3'; default: '1/3')")
     p.add_argument("--unfreeze_level", choices=["none", "layer4", "layer34", "full"], default="none")
     p.add_argument("--backbone_lr_scale", type=float, default=0.01, help="Scale factor for backbone layers relative to base LR (default: 0.01)")
-    p.add_argument("--vone_lr_scale", type=float, default=0.1, help="Scale factor for VOne trainable layers relative to base LR (default: 0.1 for fine-tuning)")
-    p.add_argument("--v1_noise", choices=["on", "off"], default="on", help="Toggle V1 neuronal noise")
+    p.add_argument("--vone_lr_scale", type=float, default=0.1, help="Scale factor for cortical trainable layers relative to base LR in default mode (default: 0.1)")
+    p.add_argument("--v1_noise", choices=["on", "off"], default="on", help="Toggle V1 neuronal noise (VOneNet / Extended VOneNet)")
     p.add_argument("--resume", choices=["auto", "none"], default="auto", help="Auto-resume interrupted run from latest.pt if found")
 
     # Dynamic vs Static Dataset options
@@ -76,20 +107,24 @@ def get_args():
                    help="'uniform': random flanker from 49 other classes (static baseline match); 'balanced': 50% similar / 50% dissimilar")
     p.add_argument("--scale_mode", choices=["full", "all"], default="full",
                    help="'full': 100% pure crowding at scale 1.0 (no acuity downsampling); 'all': 5 scales (0.2-1.0)")
+    p.add_argument("--exclude_isolated", action="store_true", default=False,
+                   help="Exclude filenames containing 'isolated' or 'sp0' when loading static crowding train/val/test sets")
+    p.add_argument("--include_filter", default=None,
+                   help="Optional substring filter to include only matching filenames (e.g. 'isolated')")
     p.add_argument("--bg_path", default="/content/background.png", help="Path to background template for dynamic dataset (default: /content/background.png)")
 
     # Pretrained Isolated Weight Initialization
     p.add_argument("--init_weights", default=None, help="Explicit path to a pretrained isolated checkpoint (.pt) to initialize weights")
     p.add_argument("--init_runs_dir", default=None, help="Root directory containing isolated seed runs (e.g. /content/drive/MyDrive/runs_compare/seed). Automatically resolves matching checkpoint for (model, seed)")
-    p.add_argument("--init_mode_match", choices=["same", "standard"], default="same",
-                   help="'same': matches training_mode (standard->standard, curriculum->curriculum); 'standard': always initializes from standard isolated checkpoint")
+    p.add_argument("--init_mode_match", choices=["same", "standard", "biomimetic"], default="same",
+                   help="'same': matches training_mode; 'standard': standard isolated checkpoint; 'biomimetic': biomimetic/curriculum isolated checkpoint")
 
     # Training Acceleration (AMP & cuDNN)
     p.add_argument("--amp", action="store_true", default=True, help="Enable Automatic Mixed Precision (AMP) on CUDA (default: True)")
     p.add_argument("--no_amp", dest="amp", action="store_false", help="Disable Automatic Mixed Precision (AMP)")
     p.add_argument("--save_predictions", action="store_true", default=True, help="Save detailed predictions (class names, confidences, errors) to predictions_test.json")
 
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def safe_torch_load(path, map_location=None):
@@ -136,10 +171,12 @@ def resolve_data_root(root_arg: str, orientation: str) -> Path:
     )
 
 
-def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_generator=None):
+def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_generator=None, splits=None):
     """Create train / val / test DataLoaders with a *shared* class mapping.
     Uses the persistent loader_generator to guarantee continuous shuffle states across epochs & resume.
     """
+    split_train, split_val, split_test = splits if splits is not None else (SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST)
+
     train_transforms = []
     if args.augmentation == "photometric":
         # Only non-spatial photometric variation (brightness, contrast, saturation, hue)
@@ -148,23 +185,27 @@ def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_g
     # ToTensor leaves tensor in [0, 1] on CPU (CurriculumTransform + Normalize are GPU-accelerated)
     train_transforms.append(transforms.ToTensor())
     transform_train = transforms.Compose(train_transforms)
-    
+
     transform_val = transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
     ])
 
+    include_filter = getattr(args, "include_filter", None)
+    exclude_filter = ["isolated", "sp0"] if getattr(args, "exclude_isolated", False) else None
+    scale_filter = "sc1_0" if getattr(args, "scale_mode", "full") == "full" else None
+
     if getattr(args, "dataset_mode", "static") == "dynamic":
         from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset
         raw_root = getattr(args, "raw_root", None) or data_root
-        if str(raw_root).rstrip("/").endswith(f"/{SPLIT_TRAIN}"):
+        if str(raw_root).rstrip("/").endswith(f"/{split_train}"):
             raw_root = Path(raw_root).parent
         target_dir = getattr(args, "run_path", None) or args.run_dir
         manifest_dir = Path(target_dir) / "dynamic_train_manifests"
         scale_mode = getattr(args, "scale_mode", "full")
         ds_tr = DynamicCrowdingDataset(
             source_root=raw_root,
-            split=SPLIT_TRAIN,
+            split=split_train,
             canvas_size=320,
             samples_per_epoch=36000,
             orientation=args.orientation,
@@ -177,29 +218,42 @@ def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_g
             manifest_dir=manifest_dir
         )
     else:
-        scale_filter = "sc1_0" if getattr(args, "scale_mode", "full") == "full" else None
-        ds_tr = PreGeneratedCanvasDataset(root=data_root, split=SPLIT_TRAIN, transform=transform_train, class_to_idx=class_to_idx, scale_filter=scale_filter)
-    scale_filter = "sc1_0" if getattr(args, "scale_mode", "full") == "full" else None
-    ds_va = PreGeneratedCanvasDataset(root=data_root, split=SPLIT_VAL,   transform=transform_val,   class_to_idx=class_to_idx, scale_filter=scale_filter)
-    ds_te = PreGeneratedCanvasDataset(root=data_root, split=SPLIT_TEST,  transform=transform_val,   class_to_idx=class_to_idx, scale_filter=scale_filter)
-    
+        ds_tr = PreGeneratedCanvasDataset(
+            root=data_root, split=split_train, transform=transform_train,
+            class_to_idx=class_to_idx, scale_filter=scale_filter,
+            include_filter=include_filter, exclude_filter=exclude_filter,
+        )
+    ds_va = PreGeneratedCanvasDataset(
+        root=data_root, split=split_val, transform=transform_val,
+        class_to_idx=class_to_idx, scale_filter=scale_filter,
+        include_filter=include_filter, exclude_filter=exclude_filter,
+    )
+    ds_te = PreGeneratedCanvasDataset(
+        root=data_root, split=split_test, transform=transform_val,
+        class_to_idx=class_to_idx, scale_filter=scale_filter,
+        include_filter=include_filter, exclude_filter=exclude_filter,
+    )
+
     def seed_worker(worker_id):
         worker_seed = torch.initial_seed() % 2**32
         np.random.seed(worker_seed)
         random.seed(worker_seed)
 
+    num_workers = int(getattr(args, "num_workers", 4))
+    pin_mem = torch.cuda.is_available()
+
     tr = DataLoader(
         ds_tr,
         batch_size=args.batch,
         shuffle=True,
-        num_workers=4,
-        pin_memory=True,
-        worker_init_fn=seed_worker,
+        num_workers=num_workers,
+        pin_memory=pin_mem,
+        worker_init_fn=seed_worker if num_workers > 0 else None,
         generator=loader_generator,
         persistent_workers=False,
     )
-    va = DataLoader(ds_va, batch_size=args.batch, shuffle=False, num_workers=4, pin_memory=True, persistent_workers=False)
-    te = DataLoader(ds_te, batch_size=args.batch, shuffle=False, num_workers=4, pin_memory=True, persistent_workers=False)
+    va = DataLoader(ds_va, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, persistent_workers=False)
+    te = DataLoader(ds_te, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, persistent_workers=False)
     return tr, va, te
 
 
@@ -228,7 +282,7 @@ def get_grad_scaler(device_type: str = "cuda", enabled: bool = True):
 
 def train_one_epoch(model, loader, opt, device, scaler=None, use_amp=False, batch_transform=None, label_smoothing=0.1):
     model.train()
-    model.apply(set_frozen_bn_eval)
+    set_frozen_modules_eval(model)
     ce = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
     loss_sum, acc_sum, n = 0.0, 0.0, 0
     dev_type = device.type if hasattr(device, "type") else "cuda"
@@ -290,8 +344,17 @@ def eval_acc(model, loader, device, use_amp=False, return_details=False):
     return acc_sum / n
 
 
-def main():
-    args = get_args()
+def main(argv=None):
+    args = get_args(argv)
+    args.model = normalize_model_name(args.model)
+    early_lr_ratio_val = parse_ratio(args.early_lr_ratio)
+
+    if args.finetune_strategy in ("v4_only", "v1_v2_v4") and args.training_mode != "standard":
+        raise ValueError(
+            f"❌ Step 2 strategy '{args.finetune_strategy}' MUST be run with --training_mode standard "
+            f"(got '{args.training_mode}')."
+        )
+
     set_seed(args.seed)
     device = torch.device(device_from_arg(args.device))
     is_cuda = (device.type == "cuda")
@@ -311,23 +374,35 @@ def main():
     data_root = resolve_data_root(args.root, args.orientation)
     print("=" * 75)
     print("🚀 Crowding Training (TinyImageNet Controlled Benchmark)")
-    print(f"   Model          : {args.model}")
-    print(f"   Training Mode  : {args.training_mode}")
-    print(f"   Orientation    : {args.orientation}")
-    print(f"   Augmentation   : {args.augmentation}")
-    print(f"   Unfreeze Level : {args.unfreeze_level}")
-    print(f"   Scale Mode     : {args.scale_mode.upper()} ({'Pure Crowding (1.0 Full Scale Only)' if args.scale_mode == 'full' else '5 Scales (0.2 - 1.0)'})")
-    print(f"   Optimizer      : {args.opt.upper()} | LR: {args.lr} | Weight Decay: {args.weight_decay}")
-    if args.model != "baseline":
-        print(f"   VOne LR Scale  : {args.vone_lr_scale} (Effective VOne LR: {args.lr * args.vone_lr_scale:.6e})")
-    print(f"   Batch Size     : {args.batch} | Seed: {args.seed}")
-    print(f"   Acceleration   : AMP: {'ON (FP16 autocast)' if use_amp else 'OFF (FP32)'} | cuDNN Benchmark: {'ON' if is_cuda else 'OFF'}")
-    print(f"   Detected Data  : {data_root}")
+    print(f"   Model             : {args.model}")
+    print(f"   Training Mode     : {args.training_mode}")
+    print(f"   Finetune Strategy : {args.finetune_strategy}")
+    print(f"   Orientation       : {args.orientation}")
+    print(f"   Augmentation      : {args.augmentation}")
+    if args.finetune_strategy == "v4_only":
+        print(f"   Step-2 V4 LR      : {args.v4_lr:.6e} (ALL other layers FROZEN)")
+    elif args.finetune_strategy == "v1_v2_v4":
+        print(f"   Step-2 V4 LR      : {args.v4_lr:.6e} | Early (V1/V2) Ratio: {args.early_lr_ratio} ({args.v4_lr * early_lr_ratio_val:.6e})")
+    else:
+        print(f"   Unfreeze Level    : {args.unfreeze_level}")
+        print(f"   Optimizer         : {args.opt.upper()} | LR: {args.lr} | Weight Decay: {args.weight_decay}")
+        if args.model != "baseline":
+            print(f"   Cortical LR Scale : {args.vone_lr_scale} (Effective LR: {args.lr * args.vone_lr_scale:.6e})")
+    print(f"   Scale Mode        : {args.scale_mode.upper()} ({'Pure Crowding (1.0 Full Scale Only)' if args.scale_mode == 'full' else '5 Scales (0.2 - 1.0)'})")
+    print(f"   Batch Size        : {args.batch} | Seed: {args.seed}")
+    print(f"   Acceleration      : AMP: {'ON (FP16 autocast)' if use_amp else 'OFF (FP32)'} | cuDNN Benchmark: {'ON' if is_cuda else 'OFF'}")
+    print(f"   Detected Data     : {data_root}")
     print("=" * 75)
 
     import glob
-    fixed_name = f"{args.model}_{args.training_mode}_{args.orientation}_seed{args.seed}_noise{args.v1_noise}"
-    
+    strat_suffix = ""
+    if args.finetune_strategy == "v4_only":
+        strat_suffix = "_s2v4only"
+    elif args.finetune_strategy == "v1_v2_v4":
+        strat_suffix = f"_s2v1v2v4_r{early_lr_ratio_val:.2f}"
+    noise_suffix = f"_noise{args.v1_noise}" if args.model in ("extended_vonenet", "vonenet") else ""
+    fixed_name = f"{args.model}_{args.training_mode}{strat_suffix}_{args.orientation}_seed{args.seed}{noise_suffix}"
+
     if args.no_subfolder:
         run_path = args.run_dir
         ensure_dir(run_path)
@@ -355,10 +430,10 @@ def main():
         latest_file = os.path.join(resume_dir, "latest.pt")
         ckpt_meta = safe_torch_load(latest_file, map_location="cpu")
         saved_args = ckpt_meta.get("args", {})
-        
+
         critical_keys = [
-            "model", "training_mode", "orientation",
-            "opt", "lr", "weight_decay", "batch",
+            "model", "training_mode", "finetune_strategy", "orientation",
+            "opt", "lr", "v4_lr", "early_lr_ratio", "weight_decay", "batch",
             "augmentation", "unfreeze_level", "dropout", "seed"
         ]
         mismatched = []
@@ -380,51 +455,43 @@ def main():
 
     args.run_path = run_path
 
-    # -------- SHARED CLASS MAPPING (critical fix) --------
-    class_to_idx = build_shared_class_mapping(data_root, ALL_SPLITS)
-    num_classes = len(class_to_idx)
-    args.num_classes = num_classes
-    print(f"\n🔑 Shared class mapping: {num_classes} classes")
-    validate_splits(data_root, ALL_SPLITS)
-
-    # Persist the mapping for reproducibility
-    mapping_path = os.path.join(run_path, "class_to_idx.json")
-    save_class_mapping(class_to_idx, mapping_path)
-
-    # -------- MODEL (num_classes derived from shared mapping) --------
-    if args.model == "biomimetic_vone_resnet18":
-        model = VOneResNet18(num_classes=num_classes, dropout=args.dropout)
-        if args.v1_noise == "off":
-            model.v1.noise_mode = None
-    elif args.model == "pure_vone_resnet18":
-        model = PureVOneResNet18(num_classes=num_classes, dropout=args.dropout)
-        if args.v1_noise == "off":
-            model.v1.noise_mode = None
-    else:
-        model = BaselineResNet18(num_classes=num_classes, dropout=args.dropout)
-        
-    model.to(device)
-
-    # -------- PRETRAINED ISOLATED WEIGHT INITIALIZATION --------
+    # -------- RESOLVE PRETRAINED ISOLATED CHECKPOINT (before class mapping for label alignment) --------
     init_ckpt_path = None
     if args.init_weights:
         init_ckpt_path = args.init_weights
     elif args.init_runs_dir:
-        # Determine mode string to match
-        mode_str = args.training_mode if args.init_mode_match == "same" else "standard"
-        if mode_str == "continuous_curriculum":
-            mode_str = "standard"
-        patterns_to_try = [
-            os.path.join(args.init_runs_dir, f"{args.model}_{mode_str}_seed{args.seed}_noise{args.v1_noise}_*"),
-            os.path.join(args.init_runs_dir, f"{args.model}_{mode_str}_seed{args.seed}_*"),
-            os.path.join(args.init_runs_dir, f"{args.model}_*seed{args.seed}*"),
-        ]
-        for pat in patterns_to_try:
-            matching = sorted(glob.glob(pat))
-            for d in reversed(matching):
-                cand = os.path.join(d, "best.pt")
-                if os.path.exists(cand):
-                    init_ckpt_path = cand
+        if args.init_mode_match == "biomimetic":
+            mode_candidates = ["biomimetic", "curriculum", "continuous_curriculum"]
+        elif args.init_mode_match == "standard":
+            mode_candidates = ["standard"]
+        else:
+            mode_candidates = [args.training_mode]
+            if args.training_mode == "continuous_curriculum":
+                mode_candidates.append("standard")
+
+        model_name_candidates = [args.model]
+        if args.model == "extended_vonenet":
+            model_name_candidates.append("biomimetic_vone_resnet18")
+        elif args.model == "vonenet":
+            model_name_candidates.append("pure_vone_resnet18")
+
+        for m_name in model_name_candidates:
+            for m_str in mode_candidates:
+                patterns_to_try = [
+                    os.path.join(args.init_runs_dir, f"{m_name}_{m_str}_seed{args.seed}_noise{args.v1_noise}*"),
+                    os.path.join(args.init_runs_dir, f"{m_name}_{m_str}_seed{args.seed}*"),
+                    os.path.join(args.init_runs_dir, f"{m_name}_*{m_str}*seed{args.seed}*"),
+                ]
+                for pat in patterns_to_try:
+                    matching = sorted(glob.glob(pat))
+                    for d in reversed(matching):
+                        cand = os.path.join(d, "best.pt")
+                        if os.path.exists(cand):
+                            init_ckpt_path = cand
+                            break
+                    if init_ckpt_path:
+                        break
+                if init_ckpt_path:
                     break
             if init_ckpt_path:
                 break
@@ -432,67 +499,64 @@ def main():
         if not init_ckpt_path:
             raise FileNotFoundError(
                 f"❌ Could not find matching isolated checkpoint in '{args.init_runs_dir}' "
-                f"for model='{args.model}', mode='{mode_str}', seed={args.seed}"
+                f"for model='{args.model}', mode='{args.init_mode_match}', seed={args.seed}"
             )
 
-    if init_ckpt_path and not resume_dir:
+    init_ckpt = None
+    if init_ckpt_path:
+        init_ckpt = safe_torch_load(init_ckpt_path, map_location="cpu")
+
+    # -------- SHARED CLASS MAPPING (align with Step 1 checkpoint when present) --------
+    if init_ckpt is not None and isinstance(init_ckpt, dict) and "class_to_idx" in init_ckpt:
+        class_to_idx = init_ckpt["class_to_idx"]
+        print(f"\n🔑 Inherited Step-1 class mapping from checkpoint ({len(class_to_idx)} classes)")
+    else:
+        class_to_idx = build_shared_class_mapping(data_root, ALL_SPLITS)
+        print(f"\n🔑 Shared class mapping: {len(class_to_idx)} classes")
+
+    num_classes = len(class_to_idx)
+    args.num_classes = num_classes
+    validate_splits(data_root, ALL_SPLITS)
+
+    # Persist the mapping for reproducibility
+    mapping_path = os.path.join(run_path, "class_to_idx.json")
+    save_class_mapping(class_to_idx, mapping_path)
+
+    # -------- MODEL (num_classes derived from shared mapping) --------
+    model = build_model(
+        args.model,
+        num_classes=num_classes,
+        dropout=args.dropout,
+        pretrained=args.pretrained,
+        v1_noise=args.v1_noise,
+    )
+    model.to(device)
+
+    if init_ckpt is not None and not resume_dir:
         print(f"\n📥 Loading initial weights from isolated checkpoint:")
         print(f"   -> {init_ckpt_path}")
-        init_ckpt = safe_torch_load(init_ckpt_path, map_location=device)
-        state_dict = init_ckpt["state_dict"] if "state_dict" in init_ckpt else init_ckpt
+        state_dict = init_ckpt["state_dict"] if isinstance(init_ckpt, dict) and "state_dict" in init_ckpt else init_ckpt
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         print(f"✅ Initial isolated weights successfully loaded into {args.model}!")
         if missing:
-            print(f"   ℹ️ Missing keys (expected for new components): {len(missing)} keys")
+            print(f"   ℹ️ Missing keys: {len(missing)} keys")
         if unexpected:
             print(f"   ℹ️ Unexpected keys: {len(unexpected)} keys")
-    
-    # 🔥 Centralized Unfreeze & Discriminative LR Logic (Matching Reference)
-    backend = model.m if args.model == "baseline" else model.resnet.m
-    for name, param in backend.named_parameters():
-        if not name.startswith("fc"):
-            param.requires_grad = False
-            
-    # Unfreeze specific layers based on user choice
-    if args.unfreeze_level in ["layer4", "layer34", "full"]:
-        for param in backend.layer4.parameters(): param.requires_grad = True
-    if args.unfreeze_level in ["layer34", "full"]:
-        for param in backend.layer3.parameters(): param.requires_grad = True
-    if args.unfreeze_level == "full":
-        for param in backend.layer2.parameters(): param.requires_grad = True
-        for param in backend.layer1.parameters(): param.requires_grad = True
-        if hasattr(backend, "conv1"):
-            for param in backend.conv1.parameters(): param.requires_grad = True
-        if hasattr(backend, "bn1"):
-            for param in backend.bn1.parameters(): param.requires_grad = True
 
-    # Build Discriminative LR Parameter Groups
-    param_groups = []
-    
-    # FC Layer (always trained with base LR)
-    param_groups.append({"params": backend.fc.parameters(), "lr": args.lr, "weight_decay": args.weight_decay})
-    
-    # VOneNet Custom Trainable Layers (v2, v4, adapter, adapter_bn) trained with fine-tuning scaled LR
-    vone_lr = args.lr * args.vone_lr_scale
-    if args.model == "biomimetic_vone_resnet18":
-        vone_params = list(model.v2.parameters()) + list(model.v4.parameters()) + list(model.adapter.parameters()) + list(model.adapter_bn.parameters())
-        param_groups.append({"params": vone_params, "lr": vone_lr, "weight_decay": args.weight_decay})
-    elif args.model == "pure_vone_resnet18":
-        vone_params = list(model.adapter.parameters()) + list(model.adapter_bn.parameters())
-        param_groups.append({"params": vone_params, "lr": vone_lr, "weight_decay": args.weight_decay})
-
-    # ResNet Layers (Discriminative fine-tuning with scaled LR)
-    if args.unfreeze_level in ["layer4", "layer34", "full"]:
-        param_groups.append({"params": backend.layer4.parameters(), "lr": args.lr * args.backbone_lr_scale, "weight_decay": args.weight_decay})
-    if args.unfreeze_level in ["layer34", "full"]:
-        param_groups.append({"params": backend.layer3.parameters(), "lr": args.lr * args.backbone_lr_scale, "weight_decay": args.weight_decay * 0.5})
-    if args.unfreeze_level == "full":
-        param_groups.append({"params": backend.layer2.parameters(), "lr": args.lr * args.backbone_lr_scale * 0.5, "weight_decay": args.weight_decay * 0.2})
-        param_groups.append({"params": backend.layer1.parameters(), "lr": args.lr * args.backbone_lr_scale * 0.5, "weight_decay": args.weight_decay * 0.2})
-        if hasattr(backend, "conv1"):
-            param_groups.append({"params": backend.conv1.parameters(), "lr": args.lr * args.backbone_lr_scale * 0.2, "weight_decay": args.weight_decay * 0.2})
-        if hasattr(backend, "bn1"):
-            param_groups.append({"params": backend.bn1.parameters(), "lr": args.lr * args.backbone_lr_scale * 0.2, "weight_decay": args.weight_decay * 0.2})
+    # 🔥 Centralized Strategy Freezing & Discriminative LR Logic
+    param_groups, layer_summary = configure_training_strategy(
+        model=model,
+        model_name=args.model,
+        strategy=args.finetune_strategy,
+        base_lr=args.lr,
+        weight_decay=args.weight_decay,
+        unfreeze_level=args.unfreeze_level,
+        backbone_lr_scale=args.backbone_lr_scale,
+        cortical_lr_scale=args.vone_lr_scale,
+        v4_lr=args.v4_lr,
+        early_lr_ratio=early_lr_ratio_val,
+    )
+    print_trainable_summary(layer_summary, title=f"Strategy '{args.finetune_strategy}' — {args.model}")
 
     if args.opt == "sgd":
         opt = torch.optim.SGD(param_groups, momentum=0.9, nesterov=True)
@@ -729,6 +793,10 @@ def main():
     summary = {
         "model": args.model,
         "training_mode": args.training_mode,
+        "finetune_strategy": args.finetune_strategy,
+        "v4_lr": args.v4_lr if args.finetune_strategy in ("v4_only", "v1_v2_v4") else None,
+        "early_lr_ratio": early_lr_ratio_val if args.finetune_strategy == "v1_v2_v4" else None,
+        "init_ckpt_path": init_ckpt_path,
         "orientation": args.orientation,
         "augmentation": args.augmentation,
         "seed": args.seed,
@@ -739,6 +807,7 @@ def main():
         "epochs_total": total_epochs,
         "unfreeze_level": args.unfreeze_level,
         "v1_noise": args.v1_noise,
+        "layer_summary": layer_summary,
         "args": vars(args),
     }
 
@@ -747,6 +816,7 @@ def main():
         json.dump(summary, f, indent=2)
 
     print(f"Summary saved to: {summary_path}")
+    return summary
 
 
 if __name__ == "__main__":

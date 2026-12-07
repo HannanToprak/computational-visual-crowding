@@ -12,7 +12,12 @@ def set_seed(seed: int):
 
 def device_from_arg(device: str):
     if device == "auto":
-        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            dev_str = "cuda"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            dev_str = "mps"
+        else:
+            dev_str = "cpu"
     else:
         dev_str = device
     return torch.device(dev_str)

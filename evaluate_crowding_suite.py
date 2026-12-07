@@ -35,9 +35,19 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from PIL import Image
 
+import re
 import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from models_tinyimagenet import BaselineResNet18, VOneResNet18, PureVOneResNet18
+from models_tinyimagenet import (
+    BaselineResNet18,
+    CORnetSResNet18,
+    ExtendedVOneResNet18,
+    VOneNetResNet18,
+    VOneResNet18,
+    PureVOneResNet18,
+    build_model,
+    normalize_model_name,
+)
 from utils_tinyimagenet import device_from_arg
 
 
@@ -85,12 +95,8 @@ FastManifestDataset = ManifestCrowdingDataset
 # -----------------------------------------------------------------------------
 
 def instantiate_model(model_name, num_classes=50, dropout=0.3):
-    if "biomimetic" in model_name:
-        return VOneResNet18(num_classes=num_classes, dropout=dropout)
-    elif "pure_vone" in model_name:
-        return PureVOneResNet18(num_classes=num_classes, dropout=dropout)
-    else:
-        return BaselineResNet18(num_classes=num_classes, dropout=dropout, pretrained=False)
+    canon = normalize_model_name(model_name)
+    return build_model(canon, num_classes=num_classes, dropout=dropout, pretrained=False)
 
 
 @torch.no_grad()
@@ -508,6 +514,7 @@ def main():
     parser.add_argument("--out_dir", "--output_dir", default="/content/drive/MyDrive/runs_finetuned_crowding/evaluation_summary", dest="out_dir", help="Output summary directory")
     parser.add_argument("--model_filter", default="*seed0*", help="Glob filter for run directories (e.g. '*seed0*')")
     parser.add_argument("--batch_size", type=int, default=128)
+    parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -542,7 +549,7 @@ def main():
     run_pattern = os.path.join(args.runs_dir, args.model_filter)
     candidate_dirs = sorted(glob.glob(run_pattern))
     
-    # Group runs by condition prefix (model_mode_orientation_seed) and keep the latest completed
+    # Group runs by condition prefix (strip optional _YYYYMMDD_HHMMSS timestamp suffix) and keep latest completed
     runs_by_group = defaultdict(list)
     for d in candidate_dirs:
         if not os.path.isdir(d):
@@ -550,9 +557,7 @@ def main():
         ckpt_path = os.path.join(d, "best.pt")
         if os.path.exists(ckpt_path):
             basename = os.path.basename(d)
-            # Remove timestamp suffix (e.g. _20261019_103721) to get condition key
-            parts = basename.rsplit("_", 2)
-            group_key = parts[0] if len(parts) >= 3 else basename
+            group_key = re.sub(r"_\d{8}_\d{6}$", "", basename)
             runs_by_group[group_key].append((d, ckpt_path))
 
     valid_runs = []
@@ -578,7 +583,7 @@ def main():
 
     # Build DataLoader once
     dataset = ManifestCrowdingDataset(manifest_rows, crowd_dir, class_to_idx, transform=eval_transform)
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=4, pin_memory=True)
+    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=torch.cuda.is_available())
     print(f"DataLoader prepared with {len(dataset)} valid samples.")
 
     all_eval_summaries = {}
@@ -588,9 +593,9 @@ def main():
         print(f"\n--- Evaluating: {run_name} ---")
 
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-        
-        # In train_crowding_tinyimagenet.py, weights are saved in 'state_dict'
-        # while 'model' is the architecture name string (e.g. 'baseline')
+
+        # In train_crowding_tinyimagenet.py / train_two_step_crowding.py, weights are saved in 'state_dict'
+        # while 'model' is the architecture name string
         if "state_dict" in ckpt:
             state_dict = ckpt["state_dict"]
         elif "model" in ckpt and isinstance(ckpt["model"], dict):
@@ -598,17 +603,14 @@ def main():
         else:
             state_dict = ckpt
 
-        # Determine architecture name (from folder name fallback, then ckpt metadata)
-        arch_type = "baseline"
-        if "biomimetic" in run_name:
-            arch_type = "biomimetic_vone_resnet18"
-        elif "pure_vone" in run_name:
-            arch_type = "pure_vone_resnet18"
-
+        # Determine architecture name (ckpt metadata first, then folder name fallback)
         if "model" in ckpt and isinstance(ckpt["model"], str):
-            arch_type = ckpt["model"]
+            arch_type = normalize_model_name(ckpt["model"])
+        else:
+            arch_type = normalize_model_name(run_name)
 
-        model = instantiate_model(arch_type, num_classes=len(class_to_idx), dropout=0.3)
+        dropout = ckpt.get("args", {}).get("dropout", 0.3) if isinstance(ckpt.get("args"), dict) else 0.3
+        model = instantiate_model(arch_type, num_classes=len(class_to_idx), dropout=dropout)
         model.load_state_dict(state_dict)
         model.to(device)
 

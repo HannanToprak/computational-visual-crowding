@@ -28,7 +28,11 @@ for p in [current_dir, current_dir / "code_tinyimagenet", current_dir.parent / "
     if p.exists() and str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from models_tinyimagenet import BaselineResNet18, PureVOneResNet18, VOneResNet18
+from models_tinyimagenet import (
+    ALL_MODEL_CHOICES,
+    build_model,
+    normalize_model_name,
+)
 
 
 def safe_torch_load(path, map_location=None):
@@ -153,23 +157,16 @@ def evaluate_checkpoint(checkpoint_path: str, data_root: str, model_type: str = 
     # 2. Resolve model architecture
     saved_args = ckpt.get("args", {})
     if model_type == "auto":
-        model_name = saved_args.get("model", "baseline")
+        model_name = ckpt.get("model", saved_args.get("model", "baseline"))
     else:
         model_name = model_type
+    model_name = normalize_model_name(model_name)
 
     num_classes = len(class_to_idx)
     dropout = saved_args.get("dropout", 0.3)
+    v1_noise = saved_args.get("v1_noise", "on")
 
-    if model_name == "baseline":
-        model = BaselineResNet18(num_classes=num_classes, pretrained=False, dropout=dropout)
-    elif model_name == "pure_vone_resnet18":
-        v1_noise = (saved_args.get("v1_noise", "on") == "on")
-        model = PureVOneResNet18(num_classes=num_classes, pretrained=False, v1_noise=v1_noise, dropout=dropout)
-    elif model_name == "biomimetic_vone_resnet18":
-        v1_noise = (saved_args.get("v1_noise", "on") == "on")
-        model = VOneResNet18(num_classes=num_classes, pretrained=False, v1_noise=v1_noise, dropout=dropout)
-    else:
-        raise ValueError(f"Unknown model name: {model_name}")
+    model = build_model(model_name, num_classes=num_classes, dropout=dropout, pretrained=False, v1_noise=v1_noise)
 
     state_dict = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
     model.load_state_dict(state_dict)
@@ -237,7 +234,7 @@ def main():
     parser.add_argument("--checkpoint", required=True, help="Path to best.pt checkpoint")
     parser.add_argument("--data_root", default="/content/crowding_trainval_dataset/crowding_trainval_dataset/horizontal",
                         help="Path to horizontal dataset root containing 'test' folder")
-    parser.add_argument("--model", default="auto", choices=["auto", "baseline", "pure_vone_resnet18", "biomimetic_vone_resnet18"])
+    parser.add_argument("--model", default="auto", choices=["auto"] + ALL_MODEL_CHOICES)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--batch", type=int, default=32)
     args = parser.parse_args()

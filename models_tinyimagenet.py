@@ -7,11 +7,73 @@ import scipy.stats as stats
 import random
 from torchvision.models import resnet18
 
-# Official Source: https://github.com/dicarlolab/vonenet
-# Reference: Dapello, J., et al. (2020). Simulating a Primary Visual Cortex at the Front of CNNs Improves Robustness. NeurIPS.
+# Official Sources:
+# - VOneNet: https://github.com/dicarlolab/vonenet
+#   Dapello, J., et al. (2020). Simulating a Primary Visual Cortex at the Front of CNNs Improves Robustness. NeurIPS.
+# - CORnet-S: https://github.com/dicarlolab/CORnet
+#   Kubilius, J., et al. (2019). Brain-Like Object Recognition with High-Performing Shallow Recurrent ANNs. NeurIPS.
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+
+# --- 1. MODEL NAMING & ALIASES ---
+
+MODEL_ALIASES = {
+    # Extended VOneNet (formerly biomimetic_vone_resnet18)
+    "extended_vonenet": "extended_vonenet",
+    "extended_vonenet_resnet18": "extended_vonenet",
+    "biomimetic_vone_resnet18": "extended_vonenet",
+    "biomimetic_vone": "extended_vonenet",
+    # VOneNet (formerly pure_vone_resnet18)
+    "vonenet": "vonenet",
+    "vonenet_resnet18": "vonenet",
+    "pure_vone_resnet18": "vonenet",
+    "pure_vone": "vonenet",
+    # CORnet-S with shared ResNet-18 backend
+    "cornet_s": "cornet_s",
+    "cornet": "cornet_s",
+    "cornet_s_resnet18": "cornet_s",
+    # Baseline ResNet-18
+    "baseline": "baseline",
+    "baseline_resnet18": "baseline",
+    "resnet18": "baseline",
+}
+
+CANONICAL_MODELS = ["extended_vonenet", "vonenet", "cornet_s", "baseline"]
+ALL_MODEL_CHOICES = list(MODEL_ALIASES.keys())
+
+
+def normalize_model_name(name: str) -> str:
+    """Normalize canonical and legacy model names to canonical identifiers."""
+    key = str(name).strip().lower()
+    if key in MODEL_ALIASES:
+        return MODEL_ALIASES[key]
+    # Substring fallback for run folder names
+    if "cornet" in key:
+        return "cornet_s"
+    if "extended_vonenet" in key or "biomimetic" in key:
+        return "extended_vonenet"
+    if "pure_vone" in key or "vonenet" in key:
+        return "vonenet"
+    if "baseline" in key or "resnet18" in key:
+        return "baseline"
+    raise ValueError(f"Unknown model name: '{name}'. Supported: {CANONICAL_MODELS} (and legacy aliases).")
+
+
+def parse_ratio(val) -> float:
+    """Parse ratio from float or fraction string (e.g. '1/3', '1/2', '0.5')."""
+    if isinstance(val, (int, float)):
+        ratio = float(val)
+    else:
+        s = str(val).strip()
+        if "/" in s:
+            num, den = s.split("/", 1)
+            ratio = float(num.strip()) / float(den.strip())
+        else:
+            ratio = float(s)
+    if not (0.0 < ratio <= 1.0):
+        raise ValueError(f"LR ratio must be in (0, 1], got {val} ({ratio})")
+    return ratio
 
 
 # --- 2. VOneNet GABOR SAMPLING (OFFICIAL DISTRIBUTIONS) ---
@@ -26,10 +88,11 @@ def sample_dist(dist, bins, n, rng, scale=None):
     if scale == "log10": vals = 10 ** vals
     return vals
 
+
 def generate_gabor_param(features, seed=42):
     """Samples Gabor parameters from official VOneNet distributions (De Valois et al. 1982)"""
     rng = np.random.RandomState(seed)
-    
+
     phase_bins = np.array([0, 360]); phase_dist = np.array([1])
     ori_bins = np.array([-22.5, 22.5, 67.5, 112.5, 157.5])
     ori_dist = np.array([66, 49, 77, 54]); ori_dist = ori_dist / ori_dist.sum()
@@ -42,7 +105,7 @@ def generate_gabor_param(features, seed=42):
     ny_dist_marg = n_joint_dist / row_sums
     sf_bins = np.array([0.5,0.7,1.0,1.4,2.0,2.8,4.0,5.6,8])
     sf_dist = np.array([4,4,8,25,32,26,28,12]); sf_dist = sf_dist / sf_dist.sum()
-    
+
     phase = sample_dist(phase_dist, phase_bins, features, rng)
     ori = sample_dist(ori_dist, ori_bins, features, rng); ori[ori < 0] += 180
     samps = rng.multivariate_normal([0,0], cov_mat, features); samps_cdf = stats.norm.cdf(samps)
@@ -54,6 +117,7 @@ def generate_gabor_param(features, seed=42):
     sf = 2 ** np.interp(samps_cdf[:,1], np.hstack(([0], sf_dist.cumsum())), np.log2(sf_bins))
     return sf, ori, phase, nx, ny
 
+
 # --- 3. V1 COMPONENTS (GABOR FILTER BANK) ---
 
 def gabor_kernel(frequency, sigma_x, sigma_y, theta=0, offset=0, ks=25):
@@ -64,6 +128,7 @@ def gabor_kernel(frequency, sigma_x, sigma_y, theta=0, offset=0, ks=25):
     g *= torch.cos(2 * np.pi * frequency * rotx + offset)
     return g
 
+
 class GFB(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size, stride=2):
         super().__init__()
@@ -71,12 +136,16 @@ class GFB(nn.Module):
         self.kernel_size, self.stride = (kernel_size, kernel_size), (stride, stride)
         self.padding = (kernel_size // 2, kernel_size // 2)
         self.weight = nn.Parameter(torch.zeros((out_channels, in_channels, kernel_size, kernel_size)), requires_grad=False)
-    def forward(self, x): return F.conv2d(x, self.weight, None, self.stride, self.padding)
+
+    def forward(self, x):
+        return F.conv2d(x, self.weight, None, self.stride, self.padding)
+
     def initialize(self, sf, theta, sigx, sigy, phase, seed=42):
         g = torch.Generator(); g.manual_seed(seed)
         random_channel = torch.randint(0, self.in_channels, (self.out_channels,), generator=g)
         for i in range(self.out_channels):
             self.weight.data[i, random_channel[i]] = gabor_kernel(sf[i], sigx[i], sigy[i], theta[i], phase[i], self.kernel_size[0])
+
 
 class VOneBlock(nn.Module):
     """Direct implementation of VOneBlock from Dapello et al. (2020)"""
@@ -89,7 +158,7 @@ class VOneBlock(nn.Module):
         self.simple_conv_q0.initialize(sf, theta, sigx, sigy, phase)
         self.simple_conv_q1.initialize(sf, theta, sigx, sigy, phase + np.pi/2)
         self.noise_mode, self.noise_scale, self.noise_level = "neuronal", 0.35, 0.07
-        
+
     def forward(self, x):
         s_q0, s_q1 = self.simple_conv_q0(x), self.simple_conv_q1(x)
         c = torch.sqrt(s_q0[:, self.simple_channels:]**2 + s_q1[:, self.simple_channels:]**2) / math.sqrt(2)
@@ -101,19 +170,21 @@ class VOneBlock(nn.Module):
             x = F.relu(x - self.noise_level) / self.noise_scale
         return x
 
-# --- 4. CORTICAL HIERARCHY (V2/V4) ---
+
+# --- 4. CORTICAL HIERARCHY (V2/V4 & CORnet-S BLOCKS) ---
 
 class DivisiveNorm(nn.Module):
     def __init__(self, gamma=0.2):
         super().__init__()
         self.register_buffer('gamma', torch.tensor(gamma, dtype=torch.float32))
-        
+
     def set_gamma(self, gamma: float):
         self.gamma.fill_(gamma)
-        
+
     def forward(self, x):
         denom = torch.sqrt(torch.mean(x**2, dim=1, keepdim=True) + 1e-5)
         return x / (1 + self.gamma * denom)
+
 
 class V2V4Block(nn.Module):
     def __init__(self, in_ch, out_ch, pool_k=1, gamma=0.2):
@@ -121,9 +192,106 @@ class V2V4Block(nn.Module):
         self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
         self.norm = DivisiveNorm(gamma=gamma)
         self.pool = nn.Identity() if pool_k <= 1 else nn.MaxPool2d(pool_k)
-    def set_pool_k(self, k: int): self.pool = nn.Identity() if k <= 1 else nn.MaxPool2d(k)
-    def set_gamma(self, gamma: float): self.norm.set_gamma(gamma)
-    def forward(self, x): return self.pool(self.norm(F.relu(self.conv(x))))
+
+    def set_pool_k(self, k: int):
+        self.pool = nn.Identity() if k <= 1 else nn.MaxPool2d(k)
+
+    def set_gamma(self, gamma: float):
+        self.norm.set_gamma(gamma)
+
+    def forward(self, x):
+        return self.pool(self.norm(F.relu(self.conv(x))))
+
+
+class CORnetV1Block(nn.Module):
+    """Learnable CORnet-S V1 block (Kubilius et al., 2019), outputting H/2 x W/2 with 64 channels."""
+    def __init__(self, in_channels=3, out_channels=64):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=7, stride=2, padding=3, bias=False)
+        self.norm1 = nn.BatchNorm2d(out_channels)
+        self.nonlin1 = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.norm2 = nn.BatchNorm2d(out_channels)
+        self.nonlin2 = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        x = self.nonlin1(self.norm1(self.conv1(x)))
+        x = self.nonlin2(self.norm2(self.conv2(x)))
+        return x
+
+
+class CORblock_S(nn.Module):
+    """Recurrent CORnet-S cortical block (Kubilius et al., 2019) with shared weights across time steps
+    and timestep-specific BatchNorms."""
+    scale = 4
+
+    def __init__(self, in_channels, out_channels, times=1, stride=2, scale=4):
+        super().__init__()
+        self.times = times
+        self.stride = stride
+        self.scale = scale
+
+        self.conv_input = nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+        self.skip = nn.Conv2d(out_channels, out_channels, kernel_size=1, stride=stride, bias=False)
+        self.norm_skip = nn.BatchNorm2d(out_channels)
+
+        mid_channels = out_channels * scale
+        self.conv1 = nn.Conv2d(out_channels, mid_channels, kernel_size=1, bias=False)
+        self.nonlin1 = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv2d(mid_channels, mid_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.nonlin2 = nn.ReLU(inplace=True)
+
+        self.conv3 = nn.Conv2d(mid_channels, out_channels, kernel_size=1, bias=False)
+        self.nonlin3 = nn.ReLU(inplace=True)
+
+        for t in range(self.times):
+            setattr(self, f"norm1_{t}", nn.BatchNorm2d(mid_channels))
+            setattr(self, f"norm2_{t}", nn.BatchNorm2d(mid_channels))
+            setattr(self, f"norm3_{t}", nn.BatchNorm2d(out_channels))
+
+    def forward(self, inp):
+        x = self.conv_input(inp)
+        for t in range(self.times):
+            if t == 0:
+                skip = self.norm_skip(self.skip(x))
+                cur_stride = self.stride
+            else:
+                skip = x
+                cur_stride = 1
+
+            x = self.conv1(x)
+            x = getattr(self, f"norm1_{t}")(x)
+            x = self.nonlin1(x)
+
+            x = F.conv2d(
+                x, self.conv2.weight, self.conv2.bias,
+                stride=(cur_stride, cur_stride),
+                padding=self.conv2.padding,
+                dilation=self.conv2.dilation,
+                groups=self.conv2.groups,
+            )
+            x = getattr(self, f"norm2_{t}")(x)
+            x = self.nonlin2(x)
+
+            x = self.conv3(x)
+            x = getattr(self, f"norm3_{t}")(x)
+
+            x = x + skip
+            x = self.nonlin3(x)
+        return x
+
+
+def _init_cortical_weights(module: nn.Module):
+    for m in module.modules():
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.BatchNorm2d):
+            nn.init.ones_(m.weight)
+            nn.init.zeros_(m.bias)
+
 
 # --- 5. FULL ARCHITECTURES ---
 
@@ -151,7 +319,7 @@ class BaselineResNet18(nn.Module):
                     param.requires_grad = False
 
     def forward(self, x):
-        if not self.skip_head: 
+        if not self.skip_head:
             x = self.m.conv1(x)
             x = self.m.bn1(x)
             x = self.m.relu(x)
@@ -161,7 +329,7 @@ class BaselineResNet18(nn.Module):
             x = self.m.layer2(x)
             x = self.m.layer3(x)
             x = self.m.layer4(x)
-            
+
             x = self.m.avgpool(x)      # Global Average Pooling: (B,512,H,W) -> (B,512,1,1)
             x = torch.flatten(x, 1)    # (B,512)
             return self.m.fc(x)
@@ -172,20 +340,25 @@ class BaselineResNet18(nn.Module):
             x = torch.flatten(x, 1)
             return self.m.fc(x)
 
-class VOneResNet18(nn.Module):
-    """VOneNet front-end (V1) integrated with a V2/V4 hierarchy and ResNet backend."""
-    def __init__(self, num_classes=50, dropout=0.0):
+
+class ExtendedVOneResNet18(nn.Module):
+    """Extended VOneNet (formerly Biomimetic VOne-ResNet18):
+    Fixed Gabor VOneBlock (V1) + V2/V4 cortical hierarchy with divisive normalization + ResNet-18 backend.
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True, v1_noise=True):
         super().__init__()
         sf, theta, phase, nx, ny = generate_gabor_param(128)
         self.v1 = VOneBlock(sf, np.deg2rad(theta), nx, ny, np.deg2rad(phase), stride=2)
-        self.v2 = V2V4Block(128, 128, pool_k=2) # Fixed spatial reduction 224->112->56
-        self.v4 = V2V4Block(128, 256, pool_k=1)
+        if not v1_noise:
+            self.v1.noise_mode = None
+        self.v2 = V2V4Block(128, 128, pool_k=2)  # Fixed spatial reduction H/2 -> H/4
+        self.v4 = V2V4Block(128, 256, pool_k=1)  # H/4, 256 channels
         self.adapter = nn.Conv2d(256, 64, kernel_size=1)
-        self.adapter_bn = nn.BatchNorm2d(64)  # Bridge: normalize features to match pretrained ResNet's expected distribution
-        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True)
-        
+        self.adapter_bn = nn.BatchNorm2d(64)     # Bridge: normalize features to match pretrained ResNet
+        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True, pretrained=pretrained)
+
     def set_developmental_stage(self, stage: str, progress: float = 0.0):
-        """Fixed spatial resolution across all stages to ensure fair comparison with Baseline."""
+        """Fixed spatial resolution across all stages to ensure fair comparison."""
         self.v2.set_pool_k(2)
         self.v4.set_pool_k(1)
         if stage == "developing":
@@ -199,39 +372,38 @@ class VOneResNet18(nn.Module):
             p = min(max(float(progress), 0.0), 1.0)
             gamma = 0.2 + 0.6 * p
             self.v2.set_gamma(gamma); self.v4.set_gamma(gamma)
-        else: # mature / adult
+        else:  # mature / adult
             self.v2.set_gamma(0.8); self.v4.set_gamma(0.8)
 
     def set_gamma(self, gamma: float):
         self.v2.set_gamma(gamma)
         self.v4.set_gamma(gamma)
-            
+
     def forward(self, x):
         x = self.v1(x)
         x = self.v2(x)
         x = self.v4(x)
-        x = F.relu(self.adapter_bn(self.adapter(x)))  # Normalize + activate before ResNet
+        x = F.relu(self.adapter_bn(self.adapter(x)))
         return self.resnet(x)
 
 
-class PureVOneResNet18(nn.Module):
-    """
-    Original (Pure) VOneNet architecture from Dapello et al. (2020) NeurIPS paper.
-    Consists of:
-    1. V1 front-end (VOneBlock: Gabor filter bank + neuronal noise) - 128 channels.
+class VOneNetResNet18(nn.Module):
+    """VOneNet (formerly Pure VOneNet) from Dapello et al. (2020):
+    1. V1 front-end (VOneBlock: fixed Gabor filter bank + neuronal noise) - 128 channels.
     2. MaxPool2d(3, stride=2, padding=1) to match standard ResNet stem spatial reduction (stride 4 total).
     3. 1x1 Conv Adapter bridge to map 128 channels to 64 channels.
-    4. Standard ResNet18 backbone with conv1 stem bypassed (skip_head=True).
-    No V2 or V4 blocks, no divisive normalization, and no developmental stages.
+    4. Standard ResNet-18 backbone with conv1 stem bypassed (skip_head=True).
     """
-    def __init__(self, num_classes=50, dropout=0.0):
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True, v1_noise=True):
         super().__init__()
         sf, theta, phase, nx, ny = generate_gabor_param(128)
         self.v1 = VOneBlock(sf, np.deg2rad(theta), nx, ny, np.deg2rad(phase), stride=2)
+        if not v1_noise:
+            self.v1.noise_mode = None
         self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         self.adapter = nn.Conv2d(128, 64, kernel_size=1)
         self.adapter_bn = nn.BatchNorm2d(64)
-        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True)
+        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True, pretrained=pretrained)
 
     def forward(self, x):
         x = self.v1(x)
@@ -239,3 +411,400 @@ class PureVOneResNet18(nn.Module):
         x = F.relu(self.adapter_bn(self.adapter(x)))
         return self.resnet(x)
 
+
+class CORnetSResNet18(nn.Module):
+    """CORnet-S V1-V2-V4 cortical front-end coupled with the SAME ResNet-18 backend as Extended VOneNet.
+    Spatial/channel alignment matches ExtendedVOneResNet18 identically:
+      - V1: CORnetV1Block (3 -> 64, stride 2 -> H/2 x W/2)
+      - V2: CORblock_S (64 -> 128, times=2, stride 2 -> H/4 x W/4)
+      - V4: CORblock_S (128 -> 256, times=4, stride 1 -> H/4 x W/4)
+      - Adapter: 1x1 Conv (256 -> 64) + BatchNorm2d(64) + ReLU
+      - Backend: BaselineResNet18(skip_head=True) (identical pretrained ResNet-18 layers 1-4 + GAP + FC)
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True, v2_times=2, v4_times=4, scale=4):
+        super().__init__()
+        self.v1 = CORnetV1Block(in_channels=3, out_channels=64)
+        self.v2 = CORblock_S(64, 128, times=v2_times, stride=2, scale=scale)
+        self.v4 = CORblock_S(128, 256, times=v4_times, stride=1, scale=scale)
+        self.adapter = nn.Conv2d(256, 64, kernel_size=1)
+        self.adapter_bn = nn.BatchNorm2d(64)
+
+        _init_cortical_weights(self.v1)
+        _init_cortical_weights(self.v2)
+        _init_cortical_weights(self.v4)
+        _init_cortical_weights(self.adapter)
+        _init_cortical_weights(self.adapter_bn)
+
+        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True, pretrained=pretrained)
+
+    def forward(self, x):
+        x = self.v1(x)
+        x = self.v2(x)
+        x = self.v4(x)
+        x = F.relu(self.adapter_bn(self.adapter(x)))
+        return self.resnet(x)
+
+
+# Backward-compatible class aliases
+VOneResNet18 = ExtendedVOneResNet18
+PureVOneResNet18 = VOneNetResNet18
+
+
+# --- 6. MODEL FACTORY & TWO-STEP STRATEGY HELPERS ---
+
+def build_model(model_name: str, num_classes: int = 50, dropout: float = 0.0,
+                pretrained: bool = True, v1_noise: str = "on") -> nn.Module:
+    """Instantiate a model by canonical or legacy name."""
+    canon = normalize_model_name(model_name)
+    noise_on = (v1_noise == "on") if isinstance(v1_noise, str) else bool(v1_noise)
+
+    if canon == "extended_vonenet":
+        return ExtendedVOneResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained, v1_noise=noise_on)
+    elif canon == "vonenet":
+        return VOneNetResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained, v1_noise=noise_on)
+    elif canon == "cornet_s":
+        return CORnetSResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    elif canon == "baseline":
+        return BaselineResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    raise ValueError(f"Unsupported canonical model: {canon}")
+
+
+def get_backend_module(model: nn.Module) -> nn.Module:
+    """Return the underlying torchvision ResNet-18 module (`m`) for any architecture."""
+    if hasattr(model, "resnet") and hasattr(model.resnet, "m"):
+        return model.resnet.m
+    if hasattr(model, "m"):
+        return model.m
+    raise AttributeError(f"Model {type(model).__name__} does not expose a ResNet-18 backend.")
+
+
+def set_frozen_modules_eval(model: nn.Module):
+    """Keep frozen BatchNorm layers and frozen FC Dropout head in eval() mode during training.
+    Preserves train() mode on VOneBlock (for stochastic neuronal noise) and all trainable modules.
+    """
+    for module in model.modules():
+        if isinstance(module, nn.BatchNorm2d):
+            if module.weight is None or not module.weight.requires_grad:
+                module.eval()
+    try:
+        backend = get_backend_module(model)
+        if hasattr(backend, "fc"):
+            fc_params = list(backend.fc.parameters())
+            if fc_params and not any(p.requires_grad for p in fc_params):
+                backend.fc.eval()
+    except AttributeError:
+        pass
+
+
+def configure_training_strategy(
+    model: nn.Module,
+    model_name: str,
+    strategy: str = "default",
+    base_lr: float = 1e-3,
+    weight_decay: float = 5e-4,
+    unfreeze_level: str = "none",
+    backbone_lr_scale: float = 0.01,
+    cortical_lr_scale: float = 0.1,
+    v4_lr: float = 1e-4,
+    early_lr_ratio=1.0 / 3.0,
+):
+    """Configure `requires_grad` and build optimizer `param_groups` for:
+      - 'default' / 'step1_isolated': Standard cortical + FC (+ optional backbone unfreeze) training.
+      - 'v4_only' (Strategy 1, Step 2): Freeze everything except V4; train ONLY V4 at low LR `v4_lr`.
+      - 'v1_v2_v4' (Strategy 2, Step 2): Freeze everything except V1, V2, V4; train V4 at `v4_lr` and
+        V1, V2 at `v4_lr * early_lr_ratio` (e.g. 1/2 or 1/3 of V4 LR). For Extended VOneNet, V1 is a
+        fixed Gabor filter bank (`VOneBlock`) and remains frozen (`requires_grad=False`).
+
+    Returns:
+        param_groups: list[dict] ready for torch.optim.AdamW / SGD
+        layer_summary: dict with per-layer trainable/frozen parameter counts and LRs
+    """
+    canon = normalize_model_name(model_name)
+    backend = get_backend_module(model)
+    param_groups = []
+
+    if strategy in ("default", "step1_isolated"):
+        # Start by freezing everything in backend except fc
+        for name, param in backend.named_parameters():
+            param.requires_grad = name.startswith("fc")
+
+        # Unfreeze backend layers per unfreeze_level
+        if unfreeze_level in ("layer4", "layer34", "full"):
+            for param in backend.layer4.parameters():
+                param.requires_grad = True
+        if unfreeze_level in ("layer34", "full"):
+            for param in backend.layer3.parameters():
+                param.requires_grad = True
+        if unfreeze_level == "full":
+            for param in backend.layer2.parameters():
+                param.requires_grad = True
+            for param in backend.layer1.parameters():
+                param.requires_grad = True
+            if hasattr(backend, "conv1"):
+                for param in backend.conv1.parameters():
+                    param.requires_grad = True
+            if hasattr(backend, "bn1"):
+                for param in backend.bn1.parameters():
+                    param.requires_grad = True
+
+        # FC head (always base LR)
+        param_groups.append({
+            "name": "fc",
+            "params": list(backend.fc.parameters()),
+            "lr": base_lr,
+            "weight_decay": weight_decay,
+        })
+
+        # Cortical front-end + adapter
+        cortical_lr = base_lr * cortical_lr_scale
+        if canon == "extended_vonenet":
+            # V1 Gabor filter bank remains strictly frozen
+            for p in model.v1.parameters():
+                p.requires_grad = False
+            for mod in (model.v2, model.v4, model.adapter, model.adapter_bn):
+                for p in mod.parameters():
+                    p.requires_grad = True
+            cortical_params = (
+                list(model.v2.parameters())
+                + list(model.v4.parameters())
+                + list(model.adapter.parameters())
+                + list(model.adapter_bn.parameters())
+            )
+            param_groups.append({
+                "name": "cortical_v2_v4_adapter",
+                "params": cortical_params,
+                "lr": cortical_lr,
+                "weight_decay": weight_decay,
+            })
+        elif canon == "cornet_s":
+            # V1, V2, V4, adapter, adapter_bn all trainable in Step 1 / default
+            for mod in (model.v1, model.v2, model.v4, model.adapter, model.adapter_bn):
+                for p in mod.parameters():
+                    p.requires_grad = True
+            cortical_params = (
+                list(model.v1.parameters())
+                + list(model.v2.parameters())
+                + list(model.v4.parameters())
+                + list(model.adapter.parameters())
+                + list(model.adapter_bn.parameters())
+            )
+            param_groups.append({
+                "name": "cortical_v1_v2_v4_adapter",
+                "params": cortical_params,
+                "lr": cortical_lr,
+                "weight_decay": weight_decay,
+            })
+        elif canon == "vonenet":
+            for p in model.v1.parameters():
+                p.requires_grad = False
+            for mod in (model.adapter, model.adapter_bn):
+                for p in mod.parameters():
+                    p.requires_grad = True
+            cortical_params = list(model.adapter.parameters()) + list(model.adapter_bn.parameters())
+            param_groups.append({
+                "name": "adapter",
+                "params": cortical_params,
+                "lr": cortical_lr,
+                "weight_decay": weight_decay,
+            })
+
+        # Unfrozen ResNet backbone layers (discriminative LR)
+        if unfreeze_level in ("layer4", "layer34", "full"):
+            param_groups.append({
+                "name": "backbone_layer4",
+                "params": list(backend.layer4.parameters()),
+                "lr": base_lr * backbone_lr_scale,
+                "weight_decay": weight_decay,
+            })
+        if unfreeze_level in ("layer34", "full"):
+            param_groups.append({
+                "name": "backbone_layer3",
+                "params": list(backend.layer3.parameters()),
+                "lr": base_lr * backbone_lr_scale,
+                "weight_decay": weight_decay * 0.5,
+            })
+        if unfreeze_level == "full":
+            param_groups.append({
+                "name": "backbone_layer2",
+                "params": list(backend.layer2.parameters()),
+                "lr": base_lr * backbone_lr_scale * 0.5,
+                "weight_decay": weight_decay * 0.2,
+            })
+            param_groups.append({
+                "name": "backbone_layer1",
+                "params": list(backend.layer1.parameters()),
+                "lr": base_lr * backbone_lr_scale * 0.5,
+                "weight_decay": weight_decay * 0.2,
+            })
+            if hasattr(backend, "conv1"):
+                param_groups.append({
+                    "name": "backbone_conv1",
+                    "params": list(backend.conv1.parameters()),
+                    "lr": base_lr * backbone_lr_scale * 0.2,
+                    "weight_decay": weight_decay * 0.2,
+                })
+            if hasattr(backend, "bn1"):
+                param_groups.append({
+                    "name": "backbone_bn1",
+                    "params": list(backend.bn1.parameters()),
+                    "lr": base_lr * backbone_lr_scale * 0.2,
+                    "weight_decay": weight_decay * 0.2,
+                })
+
+    elif strategy == "v4_only":
+        if not hasattr(model, "v4"):
+            raise ValueError(
+                f"Strategy 'v4_only' requires a model with a V4 block (extended_vonenet or cornet_s), "
+                f"got '{canon}'."
+            )
+        # Freeze ALL parameters across the entire model (v1, v2, adapter, adapter_bn, resnet, fc)
+        for p in model.parameters():
+            p.requires_grad = False
+        # Unfreeze ONLY V4
+        for p in model.v4.parameters():
+            p.requires_grad = True
+        param_groups.append({
+            "name": "v4",
+            "params": list(model.v4.parameters()),
+            "lr": float(v4_lr),
+            "weight_decay": weight_decay,
+        })
+
+    elif strategy == "v1_v2_v4":
+        if not (hasattr(model, "v1") and hasattr(model, "v2") and hasattr(model, "v4")):
+            raise ValueError(
+                f"Strategy 'v1_v2_v4' requires a model with V1, V2, and V4 blocks (extended_vonenet or cornet_s), "
+                f"got '{canon}'."
+            )
+        ratio = parse_ratio(early_lr_ratio)
+        early_lr = float(v4_lr) * ratio
+
+        # Freeze ALL parameters first (adapter, adapter_bn, resnet, fc stay frozen)
+        for p in model.parameters():
+            p.requires_grad = False
+
+        # V4 trained at v4_lr
+        for p in model.v4.parameters():
+            p.requires_grad = True
+        param_groups.append({
+            "name": "v4",
+            "params": list(model.v4.parameters()),
+            "lr": float(v4_lr),
+            "weight_decay": weight_decay,
+        })
+
+        # V2 trained at early_lr (= v4_lr * early_lr_ratio)
+        for p in model.v2.parameters():
+            p.requires_grad = True
+        param_groups.append({
+            "name": "v2",
+            "params": list(model.v2.parameters()),
+            "lr": early_lr,
+            "weight_decay": weight_decay,
+        })
+
+        # V1: stays fixed Gabor in Extended VOneNet; trained at early_lr in CORnet-S
+        if isinstance(model.v1, VOneBlock):
+            for p in model.v1.parameters():
+                p.requires_grad = False
+        else:
+            for p in model.v1.parameters():
+                p.requires_grad = True
+            param_groups.append({
+                "name": "v1",
+                "params": list(model.v1.parameters()),
+                "lr": early_lr,
+                "weight_decay": weight_decay,
+            })
+
+    else:
+        raise ValueError(f"Unknown training strategy: '{strategy}'. Choose from: default, step1_isolated, v4_only, v1_v2_v4")
+
+    layer_summary = summarize_trainable_layers(model, param_groups)
+    return param_groups, layer_summary
+
+
+def summarize_trainable_layers(model: nn.Module, param_groups: list) -> dict:
+    """Compute per-submodule trainable vs frozen parameter counts and effective LRs."""
+    param_to_lr = {}
+    for g in param_groups:
+        for p in g["params"]:
+            param_to_lr[id(p)] = g["lr"]
+
+    sections = {}
+    candidate_blocks = [
+        ("v1", getattr(model, "v1", None)),
+        ("v2", getattr(model, "v2", None)),
+        ("v4", getattr(model, "v4", None)),
+        ("adapter", getattr(model, "adapter", None)),
+        ("adapter_bn", getattr(model, "adapter_bn", None)),
+    ]
+    for name, mod in candidate_blocks:
+        if mod is not None:
+            params = list(mod.parameters())
+            n_total = sum(p.numel() for p in params)
+            n_train = sum(p.numel() for p in params if p.requires_grad)
+            lrs = sorted({param_to_lr[id(p)] for p in params if id(p) in param_to_lr})
+            sections[name] = {
+                "trainable_params": n_train,
+                "frozen_params": n_total - n_train,
+                "total_params": n_total,
+                "lrs": lrs,
+            }
+
+    try:
+        backend = get_backend_module(model)
+        fc_params = list(backend.fc.parameters())
+        fc_ids = {id(p) for p in fc_params}
+        backbone_params = [p for p in backend.parameters() if id(p) not in fc_ids]
+
+        for name, params in [("resnet_backbone", backbone_params), ("resnet_fc", fc_params)]:
+            n_total = sum(p.numel() for p in params)
+            n_train = sum(p.numel() for p in params if p.requires_grad)
+            lrs = sorted({param_to_lr[id(p)] for p in params if id(p) in param_to_lr})
+            sections[name] = {
+                "trainable_params": n_train,
+                "frozen_params": n_total - n_train,
+                "total_params": n_total,
+                "lrs": lrs,
+            }
+    except AttributeError:
+        pass
+
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    return {
+        "total_params": total_params,
+        "trainable_params": trainable_params,
+        "frozen_params": total_params - trainable_params,
+        "sections": sections,
+        "param_groups": [
+            {
+                "name": g.get("name", f"group_{i}"),
+                "lr": g["lr"],
+                "weight_decay": g.get("weight_decay", 0.0),
+                "num_params": sum(p.numel() for p in g["params"]),
+            }
+            for i, g in enumerate(param_groups)
+        ],
+    }
+
+
+def print_trainable_summary(layer_summary: dict, title: str = "Layer Freezing & LR Configuration"):
+    """Pretty-print per-layer trainable parameter counts and learning rates."""
+    print(f"\n{'-'*72}")
+    print(f"🔧 {title}")
+    print(f"{'-'*72}")
+    print(f"  {'Module':<18} | {'Status':<10} | {'Trainable':>11} | {'Frozen':>11} | {'LR'}")
+    print(f"  {'-'*18}-+-{'-'*10}-+-{'-'*11}-+-{'-'*11}-+-{'-'*14}")
+    for name, info in layer_summary["sections"].items():
+        status = "TRAINABLE" if info["trainable_params"] > 0 else "FROZEN"
+        lr_str = ", ".join(f"{lr:.2e}" for lr in info["lrs"]) if info["lrs"] else "-"
+        print(f"  {name:<18} | {status:<10} | {info['trainable_params']:>11,} | {info['frozen_params']:>11,} | {lr_str}")
+    print(f"  {'-'*18}-+-{'-'*10}-+-{'-'*11}-+-{'-'*11}-+-{'-'*14}")
+    print(
+        f"  {'TOTAL':<18} | {'':<10} | {layer_summary['trainable_params']:>11,} | "
+        f"{layer_summary['frozen_params']:>11,} | ({layer_summary['total_params']:,} total)"
+    )
+    print(f"{'-'*72}\n")

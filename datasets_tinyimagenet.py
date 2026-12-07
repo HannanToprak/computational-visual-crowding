@@ -114,30 +114,73 @@ def load_class_mapping(path):
         return json.load(f)
 
 
+def detect_split_names(root):
+    """Auto-detect train/val/test split directory names inside `root`.
+    Supports standard (`train`, `val`, `test`) and pre-generated canvas naming
+    (`canvas_stimuli_train_320`, `canvas_stimuli_val_320`, `canvas_stimuli_test_320`).
+    """
+    root_p = Path(root)
+    presets = [
+        ("train", "val", "test"),
+        ("canvas_stimuli_train_320", "canvas_stimuli_val_320", "canvas_stimuli_test_320"),
+        ("canvas_stimuli_train", "canvas_stimuli_val", "canvas_stimuli_test"),
+    ]
+    for tr, va, te in presets:
+        if (root_p / tr).exists() and (root_p / va).exists():
+            return tr, va, (te if (root_p / te).exists() else va)
+
+    # Generic fallback: match directories containing train/val/test
+    if root_p.exists():
+        dirs = [d.name for d in sorted(root_p.iterdir()) if d.is_dir() and not d.name.startswith(".")]
+        tr = next((d for d in dirs if "train" in d.lower()), None)
+        va = next((d for d in dirs if "val" in d.lower()), None)
+        te = next((d for d in dirs if "test" in d.lower()), None)
+        if tr and va:
+            return tr, va, (te or va)
+
+    raise FileNotFoundError(
+        f"Could not detect train/val split directories under '{root}'. "
+        f"Expected 'train'/'val' or 'canvas_stimuli_train_320'/'canvas_stimuli_val_320'."
+    )
+
+
+def _normalize_filters(flt):
+    if flt is None:
+        return []
+    if isinstance(flt, str):
+        return [flt] if flt else []
+    return [str(x) for x in flt if x]
+
+
 class PreGeneratedCanvasDataset(Dataset):
     """Dataset for pre-generated canvas stimuli.
-    Structure: root/split/class_name/scale_X_Y/*.png
+    Structure: root/split/class_name/[scale_X_Y/]*.png
 
     Args:
         root: Root directory containing split sub-directories.
-        split: Name of the split sub-directory (e.g. "canvas_stimuli_train_320").
+        split: Name of the split sub-directory (e.g. "canvas_stimuli_train_320" or "train").
         transform: Optional torchvision transform.
         class_to_idx: Optional shared class-to-index mapping.
         scale_filter: Optional substring filter for scale (e.g. 'sc1_0' for full-scale only).
+        include_filter: Optional substring or list of substrings (at least one must appear in filename/path).
+        exclude_filter: Optional substring or list of substrings (none may appear in filename/path).
     """
-    def __init__(self, root, split="train", transform=None, class_to_idx=None, scale_filter=None):
+    def __init__(self, root, split="train", transform=None, class_to_idx=None, scale_filter=None,
+                 include_filter=None, exclude_filter=None):
         self.root = Path(root)
         self.split = split
         self.transform = transform
         self.scale_filter = scale_filter
-        
+        self.include_filters = _normalize_filters(include_filter)
+        self.exclude_filters = _normalize_filters(exclude_filter)
+
         self.split_dir = self.root / split
         if not self.split_dir.exists():
             raise FileNotFoundError(f"Directory not found: {self.split_dir}")
-            
+
         self.image_paths = []
         self.labels = []
-        
+
         # --- Shared or per-split class mapping ---
         local_classes = sorted([
             d.name for d in self.split_dir.iterdir()
@@ -158,9 +201,16 @@ class PreGeneratedCanvasDataset(Dataset):
             self.class_to_idx = {cls: i for i, cls in enumerate(self.classes)}
             print(f"  [INFO] {split}: No shared mapping provided — building per-split mapping ({len(self.classes)} classes). "
                   f"This may cause label misalignment across splits!")
-        
-        scale_info = f" (filtered to '{self.scale_filter}')" if self.scale_filter else ""
-        print(f"Loading {split} set from {self.split_dir}{scale_info}...")
+
+        filter_notes = []
+        if self.scale_filter:
+            filter_notes.append(f"scale='{self.scale_filter}'")
+        if self.include_filters:
+            filter_notes.append(f"include={self.include_filters}")
+        if self.exclude_filters:
+            filter_notes.append(f"exclude={self.exclude_filters}")
+        filter_info = f" ({', '.join(filter_notes)})" if filter_notes else ""
+        print(f"Loading {split} set from {self.split_dir}{filter_info}...")
         skipped_classes = 0
         for cls_name in local_classes:
             if cls_name not in self.class_to_idx:
@@ -168,13 +218,17 @@ class PreGeneratedCanvasDataset(Dataset):
                 continue
             cls_dir = self.split_dir / cls_name
             # Gather all png files in all subfolders (scales)
-            images = list(cls_dir.rglob("*.png"))
+            images = sorted(cls_dir.rglob("*.png"))
             if self.scale_filter is not None:
                 images = [p for p in images if self.scale_filter in p.name]
+            if self.include_filters:
+                images = [p for p in images if any(f in p.name or f in str(p) for f in self.include_filters)]
+            if self.exclude_filters:
+                images = [p for p in images if not any(f in p.name or f in str(p) for f in self.exclude_filters)]
             for img_path in images:
                 self.image_paths.append(img_path)
                 self.labels.append(self.class_to_idx[cls_name])
-        
+
         print(f"  Found {len(set(self.labels))} classes and {len(self.image_paths)} images"
               + (f" (skipped {skipped_classes} unknown classes)" if skipped_classes else "")
               + ".")
@@ -186,13 +240,16 @@ class PreGeneratedCanvasDataset(Dataset):
         img_path = self.image_paths[idx]
         image = Image.open(img_path).convert('RGB')
         label = self.labels[idx]
-        
+
         if self.transform:
             image = self.transform(image)
-            
+
         return image, label
 
 
-# --- Dynamic On-The-Fly Crowding Dataset Export ---
-from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset
+# --- Dynamic On-The-Fly Crowding Dataset Export (optional module) ---
+try:
+    from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset
+except ImportError:
+    DynamicCrowdingDataset = None
 
