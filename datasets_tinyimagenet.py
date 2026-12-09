@@ -144,6 +144,47 @@ def detect_split_names(root):
     )
 
 
+def resolve_isolated_root(root_arg):
+    """Locate the directory containing isolated train/val/test split folders.
+    Handles direct paths, nested zip extraction (e.g. root/Final_canvas_data/canvas_stimuli_train_320),
+    and common Colab extraction directories.
+    Returns:
+        (resolved_root: Path, splits: tuple[str, str, str])
+    """
+    root_p = Path(root_arg)
+    candidates = [root_p]
+    if root_p.exists() and root_p.is_dir():
+        for sub in sorted(root_p.iterdir()):
+            if sub.is_dir() and not sub.name.startswith(".") and sub.name != "__MACOSX":
+                candidates.append(sub)
+    # Common Colab fallback paths if user passed placeholder path
+    candidates.extend([
+        Path("/content/Final_canvas_data"),
+        Path("/content"),
+        Path("/content/drive/MyDrive/Final_canvas_data"),
+    ])
+    for cand in candidates:
+        if not cand.exists() or not cand.is_dir():
+            continue
+        try:
+            splits = detect_split_names(cand)
+            return cand, splits
+        except FileNotFoundError:
+            continue
+
+    existing_info = ""
+    if root_p.exists() and root_p.is_dir():
+        kids = [d.name for d in sorted(root_p.iterdir()) if not d.name.startswith(".")][:10]
+        existing_info = f" Found inside '{root_p}': {kids}."
+    else:
+        existing_info = f" Path '{root_p}' does not exist."
+    raise FileNotFoundError(
+        f"Could not locate isolated train/val split directories from '{root_arg}'.{existing_info} "
+        f"Pass --isolated_root pointing to the folder containing 'canvas_stimuli_train_320'/'canvas_stimuli_val_320' "
+        f"(e.g. '/content/Final_canvas_data') or 'train'/'val'."
+    )
+
+
 def _normalize_filters(flt):
     if flt is None:
         return []
@@ -220,7 +261,11 @@ class PreGeneratedCanvasDataset(Dataset):
             # Gather all png files in all subfolders (scales)
             images = sorted(cls_dir.rglob("*.png"))
             if self.scale_filter is not None:
-                images = [p for p in images if self.scale_filter in p.name]
+                images = [
+                    p for p in images
+                    if (self.scale_filter in p.name)
+                    or (self.scale_filter == "sc1_0" and "scale_1_0" in p.parts)
+                ]
             if self.include_filters:
                 images = [p for p in images if any(f in p.name or f in str(p) for f in self.include_filters)]
             if self.exclude_filters:
@@ -245,6 +290,45 @@ class PreGeneratedCanvasDataset(Dataset):
             image = self.transform(image)
 
         return image, label
+
+
+class MixedOrientationDataset(Dataset):
+    """Strict 50% Vertical + 50% Horizontal combined dataset wrapper.
+    Works seamlessly with both PreGeneratedCanvasDataset (static) and
+    DynamicCrowdingDataset (online sampling), forwarding set_epoch/set_progress.
+    """
+    def __init__(self, vertical_ds: Dataset, horizontal_ds: Dataset):
+        self.vertical_ds = vertical_ds
+        self.horizontal_ds = horizontal_ds
+        self.n_vert = len(vertical_ds)
+        self.n_horiz = len(horizontal_ds)
+        if self.n_vert == 0 or self.n_horiz == 0:
+            raise ValueError(
+                f"MixedOrientationDataset requires non-empty vertical and horizontal datasets "
+                f"(got vertical={self.n_vert}, horizontal={self.n_horiz})."
+            )
+        self.n_per_ori = max(self.n_vert, self.n_horiz)
+
+    def __len__(self):
+        return 2 * self.n_per_ori
+
+    def __getitem__(self, idx):
+        pair_idx = idx // 2
+        if idx % 2 == 0:
+            return self.vertical_ds[pair_idx % self.n_vert]
+        return self.horizontal_ds[pair_idx % self.n_horiz]
+
+    def set_epoch(self, epoch: int):
+        if hasattr(self.vertical_ds, "set_epoch"):
+            self.vertical_ds.set_epoch(epoch)
+        if hasattr(self.horizontal_ds, "set_epoch"):
+            self.horizontal_ds.set_epoch(epoch)
+
+    def set_progress(self, progress: float):
+        if hasattr(self.vertical_ds, "set_progress"):
+            self.vertical_ds.set_progress(progress)
+        if hasattr(self.horizontal_ds, "set_progress"):
+            self.horizontal_ds.set_progress(progress)
 
 
 # --- Dynamic On-The-Fly Crowding Dataset Export (optional module) ---

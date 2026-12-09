@@ -14,10 +14,10 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from datasets_tinyimagenet import (
     PreGeneratedCanvasDataset,
+    MixedOrientationDataset,
     build_shared_class_mapping,
     validate_splits,
     save_class_mapping,
-    detect_split_names,
 )
 from models_tinyimagenet import (
     ALL_MODEL_CHOICES,
@@ -29,7 +29,7 @@ from models_tinyimagenet import (
     set_frozen_modules_eval,
 )
 from stimuli_tinyimagenet import CurriculumTransform, BatchCurriculumTransform
-from utils_tinyimagenet import set_seed, device_from_arg, ensure_dir, accuracy_from_logits
+from utils_tinyimagenet import set_seed, device_from_arg, ensure_dir, accuracy_from_logits, save_training_logs
 
 # ---- Split directory names (centralised) ----
 SPLIT_TRAIN = "train"
@@ -47,7 +47,12 @@ def get_args(argv=None):
         help="Model architecture: extended_vonenet (formerly biomimetic_vone_resnet18), vonenet (formerly pure_vone_resnet18), cornet_s, baseline",
     )
     p.add_argument("--root", default="/content/crowding_trainval_dataset", help="Root directory containing crowding dataset")
-    p.add_argument("--orientation", choices=["vertical", "horizontal", "vertical_angled", "horizontal_angled"], default="vertical", help="Orientation subset (vertical / horizontal / vertical_angled / horizontal_angled)")
+    p.add_argument(
+        "--orientation",
+        choices=["mixed", "vertical", "horizontal", "vertical_angled", "horizontal_angled"],
+        default="vertical",
+        help="Orientation subset ('mixed' = 50% vertical + 50% horizontal, or single orientation)",
+    )
     p.add_argument("--canvas", type=int, default=128)
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -72,6 +77,8 @@ def get_args(argv=None):
     p.add_argument("--epochs_mature", type=int, default=40)
     p.add_argument("--epochs_developing", type=int, default=0)
     p.add_argument("--epochs_standard", type=int, default=120)
+    p.add_argument("--maturation_epochs", type=int, default=80,
+                   help="Epoch at which continuous_curriculum reaches progress=1.0 (full maturity), followed by mature plateau (default: 80)")
 
     p.add_argument("--run_dir", default="runs_crowding_compare")
     p.add_argument("--no_subfolder", action="store_true", help="Write all checkpoints and outputs directly into --run_dir without creating a subfolder")
@@ -118,11 +125,14 @@ def get_args(argv=None):
     p.add_argument("--init_runs_dir", default=None, help="Root directory containing isolated seed runs (e.g. /content/drive/MyDrive/runs_compare/seed). Automatically resolves matching checkpoint for (model, seed)")
     p.add_argument("--init_mode_match", choices=["same", "standard", "biomimetic"], default="same",
                    help="'same': matches training_mode; 'standard': standard isolated checkpoint; 'biomimetic': biomimetic/curriculum isolated checkpoint")
+    p.add_argument("--init_ckpt_type", choices=["last", "best"], default="last",
+                   help="Which checkpoint file to load when resolving --init_runs_dir ('last': last.pt/latest.pt, 'best': best.pt; default: last)")
 
     # Training Acceleration (AMP & cuDNN)
     p.add_argument("--amp", action="store_true", default=True, help="Enable Automatic Mixed Precision (AMP) on CUDA (default: True)")
     p.add_argument("--no_amp", dest="amp", action="store_false", help="Disable Automatic Mixed Precision (AMP)")
     p.add_argument("--save_predictions", action="store_true", default=True, help="Save detailed predictions (class names, confidences, errors) to predictions_test.json")
+    p.add_argument("--save_every", type=int, default=10, help="Save periodic checkpoint epoch_XXX.pt every N epochs in addition to best.pt and latest.pt (0 to disable, default: 10)")
 
     return p.parse_args(argv)
 
@@ -136,9 +146,11 @@ def safe_torch_load(path, map_location=None):
 
 
 def resolve_data_root(root_arg: str, orientation: str) -> Path:
-    """Robustly locate the directory containing train/val/test splits for the given orientation."""
+    """Robustly locate the directory containing train/val/test splits for the given single orientation."""
     base_orientation = "vertical" if "vertical" in orientation else "horizontal"
+    opposite_orientation = "horizontal" if base_orientation == "vertical" else "vertical"
     root_p = Path(root_arg)
+
     candidates = [
         root_p / orientation,
         root_p / base_orientation,
@@ -146,20 +158,27 @@ def resolve_data_root(root_arg: str, orientation: str) -> Path:
         root_p / "crowding_trainval_dataset" / base_orientation,
         root_p / "crowding_trainval_dataset" / "crowding_trainval_dataset" / orientation,
         root_p / "crowding_trainval_dataset" / "crowding_trainval_dataset" / base_orientation,
-        root_p,  # in case user directly passed /content/.../vertical
+        root_p.parent / orientation,
+        root_p.parent / base_orientation,
+    ]
+    # Only allow root_p itself if it isn't explicitly named after the opposite orientation
+    if opposite_orientation not in root_p.name.lower():
+        candidates.append(root_p)
+
+    candidates.extend([
         Path("/content") / orientation,
         Path("/content") / base_orientation,
         Path("/content") / "crowding_trainval_dataset" / orientation,
         Path("/content") / "crowding_trainval_dataset" / base_orientation,
         Path("/content") / "crowding_trainval_dataset" / "crowding_trainval_dataset" / orientation,
         Path("/content") / "crowding_trainval_dataset" / "crowding_trainval_dataset" / base_orientation,
-    ]
+    ])
     for cand in candidates:
         if (cand / "train").exists() and (cand / "val").exists():
             return cand
 
     # Deep recursive search fallback
-    for search_root in [root_p, Path("/content")]:
+    for search_root in [root_p, root_p.parent, Path("/content")]:
         if search_root.exists():
             matches = list(search_root.rglob(f"{orientation}/train")) or list(search_root.rglob(f"{base_orientation}/train"))
             if matches:
@@ -171,8 +190,20 @@ def resolve_data_root(root_arg: str, orientation: str) -> Path:
     )
 
 
-def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_generator=None, splits=None):
+def resolve_data_target(root_arg: str, orientation: str):
+    """Resolve either a single Path (for single orientation) or
+    {'vertical': Path, 'horizontal': Path} when orientation == 'mixed' (50% V + 50% H)."""
+    if orientation == "mixed":
+        return {
+            "vertical": resolve_data_root(root_arg, "vertical"),
+            "horizontal": resolve_data_root(root_arg, "horizontal"),
+        }
+    return resolve_data_root(root_arg, orientation)
+
+
+def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generator=None, splits=None):
     """Create train / val / test DataLoaders with a *shared* class mapping.
+    Supports single-orientation Path OR {'vertical': Path, 'horizontal': Path} for 50%/50% mixed mode.
     Uses the persistent loader_generator to guarantee continuous shuffle states across epochs & resume.
     """
     split_train, split_val, split_test = splits if splits is not None else (SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST)
@@ -194,45 +225,86 @@ def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_g
     include_filter = getattr(args, "include_filter", None)
     exclude_filter = ["isolated", "sp0"] if getattr(args, "exclude_isolated", False) else None
     scale_filter = "sc1_0" if getattr(args, "scale_mode", "full") == "full" else None
+    is_mixed = isinstance(data_root, dict)
+
+    def _make_static_split(split_name, transform):
+        if is_mixed:
+            ds_v = PreGeneratedCanvasDataset(
+                root=data_root["vertical"], split=split_name, transform=transform,
+                class_to_idx=class_to_idx, scale_filter=scale_filter,
+                include_filter=include_filter, exclude_filter=exclude_filter,
+            )
+            ds_h = PreGeneratedCanvasDataset(
+                root=data_root["horizontal"], split=split_name, transform=transform,
+                class_to_idx=class_to_idx, scale_filter=scale_filter,
+                include_filter=include_filter, exclude_filter=exclude_filter,
+            )
+            return MixedOrientationDataset(ds_v, ds_h)
+        return PreGeneratedCanvasDataset(
+            root=data_root, split=split_name, transform=transform,
+            class_to_idx=class_to_idx, scale_filter=scale_filter,
+            include_filter=include_filter, exclude_filter=exclude_filter,
+        )
 
     if getattr(args, "dataset_mode", "static") == "dynamic":
         from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset
-        raw_root = getattr(args, "raw_root", None) or data_root
+        default_raw = data_root["vertical"] if is_mixed else data_root
+        raw_root = getattr(args, "raw_root", None) or default_raw
         if str(raw_root).rstrip("/").endswith(f"/{split_train}"):
             raw_root = Path(raw_root).parent
         target_dir = getattr(args, "run_path", None) or args.run_dir
         manifest_dir = Path(target_dir) / "dynamic_train_manifests"
         scale_mode = getattr(args, "scale_mode", "full")
-        ds_tr = DynamicCrowdingDataset(
-            source_root=raw_root,
-            split=split_train,
-            canvas_size=320,
-            samples_per_epoch=36000,
-            orientation=args.orientation,
-            similarity_mode=getattr(args, "similarity_mode", "uniform"),
-            scale_mode=scale_mode,
-            bg_path=getattr(args, "bg_path", None),
-            seed=args.seed,
-            transform=transform_train,
-            class_to_idx=class_to_idx,
-            manifest_dir=manifest_dir
-        )
+        if is_mixed or getattr(args, "orientation", None) == "mixed":
+            ds_v = DynamicCrowdingDataset(
+                source_root=raw_root,
+                split=split_train,
+                canvas_size=320,
+                samples_per_epoch=18000,
+                orientation="vertical",
+                similarity_mode=getattr(args, "similarity_mode", "uniform"),
+                scale_mode=scale_mode,
+                bg_path=getattr(args, "bg_path", None),
+                seed=args.seed,
+                transform=transform_train,
+                class_to_idx=class_to_idx,
+                manifest_dir=manifest_dir / "vertical",
+            )
+            ds_h = DynamicCrowdingDataset(
+                source_root=raw_root,
+                split=split_train,
+                canvas_size=320,
+                samples_per_epoch=18000,
+                orientation="horizontal",
+                similarity_mode=getattr(args, "similarity_mode", "uniform"),
+                scale_mode=scale_mode,
+                bg_path=getattr(args, "bg_path", None),
+                seed=args.seed + 10000,
+                transform=transform_train,
+                class_to_idx=class_to_idx,
+                manifest_dir=manifest_dir / "horizontal",
+            )
+            ds_tr = MixedOrientationDataset(ds_v, ds_h)
+        else:
+            ds_tr = DynamicCrowdingDataset(
+                source_root=raw_root,
+                split=split_train,
+                canvas_size=320,
+                samples_per_epoch=36000,
+                orientation=args.orientation,
+                similarity_mode=getattr(args, "similarity_mode", "uniform"),
+                scale_mode=scale_mode,
+                bg_path=getattr(args, "bg_path", None),
+                seed=args.seed,
+                transform=transform_train,
+                class_to_idx=class_to_idx,
+                manifest_dir=manifest_dir,
+            )
     else:
-        ds_tr = PreGeneratedCanvasDataset(
-            root=data_root, split=split_train, transform=transform_train,
-            class_to_idx=class_to_idx, scale_filter=scale_filter,
-            include_filter=include_filter, exclude_filter=exclude_filter,
-        )
-    ds_va = PreGeneratedCanvasDataset(
-        root=data_root, split=split_val, transform=transform_val,
-        class_to_idx=class_to_idx, scale_filter=scale_filter,
-        include_filter=include_filter, exclude_filter=exclude_filter,
-    )
-    ds_te = PreGeneratedCanvasDataset(
-        root=data_root, split=split_test, transform=transform_val,
-        class_to_idx=class_to_idx, scale_filter=scale_filter,
-        include_filter=include_filter, exclude_filter=exclude_filter,
-    )
+        ds_tr = _make_static_split(split_train, transform_train)
+
+    ds_va = _make_static_split(split_val, transform_val)
+    ds_te = _make_static_split(split_test, transform_val)
 
     def seed_worker(worker_id):
         worker_seed = torch.initial_seed() % 2**32
@@ -241,6 +313,7 @@ def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_g
 
     num_workers = int(getattr(args, "num_workers", 4))
     pin_mem = torch.cuda.is_available()
+    dl_extra = {"persistent_workers": True, "prefetch_factor": 4} if num_workers > 0 else {"persistent_workers": False}
 
     tr = DataLoader(
         ds_tr,
@@ -250,10 +323,10 @@ def make_loaders(data_root: Path, stage: str, class_to_idx: dict, args, loader_g
         pin_memory=pin_mem,
         worker_init_fn=seed_worker if num_workers > 0 else None,
         generator=loader_generator,
-        persistent_workers=False,
+        **dl_extra,
     )
-    va = DataLoader(ds_va, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, persistent_workers=False)
-    te = DataLoader(ds_te, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, persistent_workers=False)
+    va = DataLoader(ds_va, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, **dl_extra)
+    te = DataLoader(ds_te, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, **dl_extra)
     return tr, va, te
 
 
@@ -344,6 +417,56 @@ def eval_acc(model, loader, device, use_amp=False, return_details=False):
     return acc_sum / n
 
 
+@torch.no_grad()
+def eval_val_dual(model, loader, device, batch_transform=None, use_amp=False):
+    """Evaluate BOTH developmental-matched validation accuracy and sharp mature validation accuracy
+    in a single pass over the validation DataLoader.
+
+    Args:
+        loader: Validation DataLoader yielding ImageNet-normalized sharp RGB tensors.
+        batch_transform: Current epoch's BatchCurriculumTransform (holding stage & progress).
+
+    Returns:
+        (val_matched_acc, val_sharp_acc)
+    """
+    model.eval()
+    sharp_sum, matched_sum, n = 0.0, 0.0, 0
+    dev_type = device.type if hasattr(device, "type") else "cuda"
+    need_matched = (
+        batch_transform is not None
+        and getattr(batch_transform, "stage", "mature") != "mature"
+        and not (
+            getattr(batch_transform, "stage", None) == "continuous"
+            and getattr(getattr(batch_transform, "curriculum", None), "progress", 0.0) >= 1.0
+        )
+    )
+
+    for x, y in loader:
+        x = x.to(device, non_blocking=True)
+        y = y.to(device, non_blocking=True)
+        b = x.size(0)
+
+        # 1. Sharp mature validation (full resolution, full color)
+        with get_autocast(dev_type, enabled=use_amp):
+            logits_sharp = model(x)
+        acc_sharp = accuracy_from_logits(logits_sharp, y)
+        sharp_sum += acc_sharp * b
+
+        # 2. Developmental-matched validation (current epoch's blur + grayscale)
+        if need_matched:
+            x_raw = (x * batch_transform.std + batch_transform.mean).clamp(0.0, 1.0)
+            x_matched = batch_transform(x_raw)
+            with get_autocast(dev_type, enabled=use_amp):
+                logits_matched = model(x_matched)
+            matched_sum += accuracy_from_logits(logits_matched, y) * b
+        else:
+            matched_sum += acc_sharp * b
+
+        n += b
+
+    return matched_sum / n, sharp_sum / n
+
+
 def main(argv=None):
     args = get_args(argv)
     args.model = normalize_model_name(args.model)
@@ -359,9 +482,11 @@ def main(argv=None):
     device = torch.device(device_from_arg(args.device))
     is_cuda = (device.type == "cuda")
 
-    # Performance optimization: enable cuDNN auto-tuner on CUDA
+    # Performance optimization: enable cuDNN auto-tuner and Ampere/A100 TF32 on CUDA
     if is_cuda:
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     # Automatic Mixed Precision (AMP) setup
     use_amp = bool(args.amp and is_cuda)
@@ -371,13 +496,13 @@ def main(argv=None):
     loader_generator = torch.Generator()
     loader_generator.manual_seed(args.seed)
 
-    data_root = resolve_data_root(args.root, args.orientation)
+    data_root = resolve_data_target(args.root, args.orientation)
     print("=" * 75)
     print("🚀 Crowding Training (TinyImageNet Controlled Benchmark)")
     print(f"   Model             : {args.model}")
     print(f"   Training Mode     : {args.training_mode}")
     print(f"   Finetune Strategy : {args.finetune_strategy}")
-    print(f"   Orientation       : {args.orientation}")
+    print(f"   Orientation       : {args.orientation}" + (" (50% Vertical + 50% Horizontal)" if args.orientation == "mixed" else ""))
     print(f"   Augmentation      : {args.augmentation}")
     if args.finetune_strategy == "v4_only":
         print(f"   Step-2 V4 LR      : {args.v4_lr:.6e} (ALL other layers FROZEN)")
@@ -482,12 +607,16 @@ def main(argv=None):
                     os.path.join(args.init_runs_dir, f"{m_name}_{m_str}_seed{args.seed}*"),
                     os.path.join(args.init_runs_dir, f"{m_name}_*{m_str}*seed{args.seed}*"),
                 ]
+                ckpt_candidates = ["last.pt", "latest.pt", "best.pt"] if args.init_ckpt_type == "last" else ["best.pt", "last.pt", "latest.pt"]
                 for pat in patterns_to_try:
                     matching = sorted(glob.glob(pat))
                     for d in reversed(matching):
-                        cand = os.path.join(d, "best.pt")
-                        if os.path.exists(cand):
-                            init_ckpt_path = cand
+                        for ckpt_fname in ckpt_candidates:
+                            cand = os.path.join(d, ckpt_fname)
+                            if os.path.exists(cand):
+                                init_ckpt_path = cand
+                                break
+                        if init_ckpt_path:
                             break
                     if init_ckpt_path:
                         break
@@ -507,16 +636,28 @@ def main(argv=None):
         init_ckpt = safe_torch_load(init_ckpt_path, map_location="cpu")
 
     # -------- SHARED CLASS MAPPING (align with Step 1 checkpoint when present) --------
+    primary_root = data_root["vertical"] if isinstance(data_root, dict) else data_root
     if init_ckpt is not None and isinstance(init_ckpt, dict) and "class_to_idx" in init_ckpt:
         class_to_idx = init_ckpt["class_to_idx"]
         print(f"\n🔑 Inherited Step-1 class mapping from checkpoint ({len(class_to_idx)} classes)")
     else:
-        class_to_idx = build_shared_class_mapping(data_root, ALL_SPLITS)
+        if isinstance(data_root, dict):
+            all_classes = set()
+            for r in data_root.values():
+                all_classes.update(build_shared_class_mapping(r, ALL_SPLITS).keys())
+            class_to_idx = {cls: i for i, cls in enumerate(sorted(all_classes))}
+        else:
+            class_to_idx = build_shared_class_mapping(primary_root, ALL_SPLITS)
         print(f"\n🔑 Shared class mapping: {len(class_to_idx)} classes")
 
     num_classes = len(class_to_idx)
     args.num_classes = num_classes
-    validate_splits(data_root, ALL_SPLITS)
+    if isinstance(data_root, dict):
+        for ori_name, r in data_root.items():
+            print(f"Validating splits for orientation '{ori_name}': {r}")
+            validate_splits(r, ALL_SPLITS)
+    else:
+        validate_splits(primary_root, ALL_SPLITS)
 
     # Persist the mapping for reproducibility
     mapping_path = os.path.join(run_path, "class_to_idx.json")
@@ -683,7 +824,8 @@ def main(argv=None):
 
             t0 = time.time()
             if args.training_mode == "continuous_curriculum":
-                stage_progress = (epoch_global - 1) / max(1, total_epochs - 1)
+                eff_mat = min(args.maturation_epochs, total_epochs) if args.maturation_epochs > 0 else total_epochs
+                stage_progress = min(1.0, (epoch_global - 1) / max(1, eff_mat - 1))
             else:
                 stage_progress = (e + 1) / stage_epochs
             
@@ -704,16 +846,34 @@ def main(argv=None):
                 batch_transform=batch_transform,
                 label_smoothing=args.label_smoothing
             )
-            va_acc = eval_acc(model, va, device, use_amp=use_amp)
+            va_matched_acc, va_sharp_acc = eval_val_dual(
+                model, va, device, batch_transform=batch_transform, use_amp=use_amp
+            )
+            va_acc = va_sharp_acc
             scheduler.step()
-            
+
             current_lr = opt.param_groups[0]['lr']
             progress_str = f" (prog {stage_progress:.2f})" if args.training_mode == "continuous_curriculum" else ""
-            print(f"Epoch {epoch_global}/{total_epochs} | Stage {stage}{progress_str} | LR {current_lr:.6e} | Loss {loss:.4f} | TrainAcc {acc:.4f} | ValAcc {va_acc:.4f}")
+            epoch_line = (
+                f"Epoch {epoch_global}/{total_epochs} | Stage {stage}{progress_str} | LR {current_lr:.6e} | "
+                f"Loss {loss:.4f} | TrainAcc {acc:.4f} | ValMatched {va_matched_acc:.4f} | ValSharp {va_sharp_acc:.4f}"
+            )
+            print(epoch_line)
 
             dt = time.time() - t0
-            row = {"epoch": epoch_global, "stage": stage, "loss": loss, "train_acc": acc, "val_acc": va_acc, "lr": current_lr, "sec": dt}
+            row = {
+                "epoch": epoch_global,
+                "stage": stage,
+                "loss": loss,
+                "train_acc": acc,
+                "val_acc": va_sharp_acc,
+                "val_matched_acc": va_matched_acc,
+                "val_sharp_acc": va_sharp_acc,
+                "lr": current_lr,
+                "sec": dt,
+            }
             log.append(row)
+            save_training_logs(run_path, log, epoch_line=epoch_line)
             is_best = va_acc > best_acc
             if is_best:
                 best_acc = va_acc
@@ -741,7 +901,30 @@ def main(argv=None):
                 torch.save(ckpt, best_path)
                 print(f"New BEST (global): {best_path} (ValAcc: {best_acc:.4f})")
 
+            if args.save_every > 0 and (epoch_global % args.save_every == 0):
+                periodic_path = os.path.join(run_path, f"epoch_{epoch_global:03d}.pt")
+                periodic_ckpt = {
+                    "epoch": epoch_global,
+                    "stage": stage,
+                    "model": args.model,
+                    "state_dict": model.state_dict(),
+                    "val_acc": va_sharp_acc,
+                    "val_matched_acc": va_matched_acc,
+                    "val_sharp_acc": va_sharp_acc,
+                    "best_acc": best_acc,
+                    "args": vars(args),
+                    "class_to_idx": class_to_idx,
+                }
+                torch.save(periodic_ckpt, periodic_path)
+                print(f"💾 Saved periodic checkpoint: {periodic_path}")
+
         cumulative_start_epoch = cumulative_end_epoch
+
+    # Persist explicit last.pt alongside latest.pt and best.pt
+    last_path = os.path.join(run_path, "last.pt")
+    if os.path.exists(latest_path):
+        import shutil
+        shutil.copy2(latest_path, last_path)
 
     print("\nTraining complete evaluating on test set...")
     _, _, te = make_loaders(data_root, stage="mature", class_to_idx=class_to_idx, args=args, loader_generator=loader_generator)
@@ -801,6 +984,8 @@ def main(argv=None):
         "augmentation": args.augmentation,
         "seed": args.seed,
         "best_val_acc": best_acc,
+        "best_val_sharp_acc": best_acc,
+        "best_val_matched_acc": max([r.get("val_matched_acc", -1.0) for r in log], default=-1.0),
         "test_acc": test_acc_best,
         "test_acc_best": test_acc_best,
         "test_acc_last": test_acc_last,

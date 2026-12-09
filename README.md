@@ -53,20 +53,28 @@ python train_two_step_crowding.py \
   --phase all \
   --models extended_vonenet cornet_s \
   --step1_modes biomimetic standard \
+  --biomimetic_mode continuous_curriculum \
+  --step1_ckpt_type last \
   --step2_strategies v4_only v1_v2_v4 \
+  --step2_dataset_mode dynamic \
+  --raw_root /content/really_final_dataset_split \
   --isolated_root /content/isolated_dataset \
   --crowding_root /content/crowding_trainval_dataset \
-  --orientation vertical \
+  --orientation mixed \
   --step1_lr 1e-3 \
   --step2_epochs 40 \
   --step2_v4_lr 1e-4 \
   --step2_early_lr_ratio 1/3 \
-  --batch 32 \
-  --seeds 0 \
+  --save_every 10 \
+  --batch 64 \
+  --seeds 0 1 \
   --out_dir /content/drive/MyDrive/runs_two_step_crowding
 ```
 
-To use half (`1/2`) instead of one-third (`1/3`) for V1/V2 LR in Strategy 2, simply pass `--step2_early_lr_ratio 1/2`.
+- `--orientation mixed` uses **strictly 50% Vertical + 50% Horizontal** crowding stimuli in both `static` and `dynamic` modes.
+- `--step1_ckpt_type last` initializes Step 2 from Step 1's `last.pt` checkpoint (pass `best` to use `best.pt`).
+- `--save_every 10` saves periodic snapshots (`epoch_010.pt`, `epoch_020.pt`, ...) alongside `best.pt`, `last.pt`, and `latest.pt`.
+- To use half (`1/2`) instead of one-third (`1/3`) for V1/V2 LR in Strategy 2, simply pass `--step2_early_lr_ratio 1/2`.
 
 ### 3. Evaluate All Step 2 Models on the Psychophysical Crowding Suite
 ```bash

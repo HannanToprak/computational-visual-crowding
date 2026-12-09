@@ -406,7 +406,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
             img_size=64,
             fname_suffix="isolated",
         )
-        # Use vertical/train|val|test naming for crowding!
+        # Create BOTH vertical and horizontal crowding splits to test mixed (50% V + 50% H)!
         _create_dummy_dataset(
             crowd_root / "vertical",
             splits=["train", "val", "test"],
@@ -415,7 +415,20 @@ def test_end_to_end_two_step_pipeline_and_eval():
             img_size=64,
             fname_suffix="sc1_0_sp64",
         )
+        _create_dummy_dataset(
+            crowd_root / "horizontal",
+            splits=["train", "val", "test"],
+            classes=classes,
+            n_per_class=2,
+            img_size=64,
+            fname_suffix="sc1_0_sp64",
+        )
         _create_dummy_eval_suite(eval_stim_root, classes=classes, img_size=64)
+
+        # Verify MixedOrientationDataset exact 50% Vertical + 50% Horizontal ratio & sibling auto-resolution
+        resolved_mixed = train_crowding_tinyimagenet.resolve_data_target(str(crowd_root / "vertical"), "mixed")
+        assert resolved_mixed["vertical"].name == "vertical"
+        assert resolved_mixed["horizontal"].name == "horizontal"
 
         results = train_two_step_crowding.main([
             "--phase", "all",
@@ -424,7 +437,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
             "--step2_strategies", "v4_only", "v1_v2_v4",
             "--isolated_root", str(iso_root),
             "--crowding_root", str(crowd_root),
-            "--orientation", "vertical",
+            "--orientation", "mixed",
             "--step1_epochs_early", "1",
             "--step1_epochs_intermediate", "1",
             "--step1_epochs_mature", "1",
@@ -432,6 +445,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
             "--step2_epochs", "1",
             "--step2_v4_lr", "1e-4",
             "--step2_early_lr_ratio", "1/3",
+            "--save_every", "1",
             "--batch", "2",
             "--num_workers", "0",
             "--device", "cpu",
@@ -446,8 +460,16 @@ def test_end_to_end_two_step_pipeline_and_eval():
         assert (out_dir / "pipeline_summary.json").exists()
         assert (out_dir / "PIPELINE_REPORT.md").exists()
 
-        # Verify frozen FC weights in every Step 2 checkpoint match its Step 1 init checkpoint bit-for-bit!
+        # Verify frozen FC weights in every Step 2 checkpoint match its Step 1 init checkpoint bit-for-bit,
+        # verify Step 2 initialized from Step 1's last.pt by default,
+        # and verify periodic epoch_001.pt + last.pt checkpoints were saved alongside best.pt and latest.pt!
+        for r1 in results["step1_isolated"]:
+            assert (Path(r1["run_path"]) / "last.pt").exists(), f"Missing last.pt in {r1['run_path']}"
         for r2 in results["step2_crowding"]:
+            assert r2["init_ckpt_path"].endswith("last.pt"), f"Expected Step 2 to init from last.pt, got {r2['init_ckpt_path']}"
+            assert (Path(r2["run_path"]) / "epoch_001.pt").exists(), f"Missing periodic checkpoint in {r2['run_path']}"
+            assert (Path(r2["run_path"]) / "last.pt").exists(), f"Missing last.pt in {r2['run_path']}"
+            assert (Path(r2["run_path"]) / "latest.pt").exists()
             ckpt1 = torch.load(r2["init_ckpt_path"], map_location="cpu", weights_only=False)
             ckpt2 = torch.load(r2["best_ckpt"], map_location="cpu", weights_only=False)
             assert ckpt1["class_to_idx"] == ckpt2["class_to_idx"]
@@ -480,8 +502,29 @@ def test_end_to_end_two_step_pipeline_and_eval():
             eval_data = json.load(f)
         assert len(eval_data) == 8, f"Expected evaluate_crowding_suite to evaluate all 8 runs, got {len(eval_data)}"
 
-        # Also test standalone train_crowding_tinyimagenet.py with Strategy 2 (ratio 1/2)
-        s1_ckpt = results["step1_isolated"][0]["best_ckpt"]
+        # Verify MixedOrientationDataset exact 50%/50% ratio even with unequal lengths + set_epoch forwarding
+        from datasets_tinyimagenet import MixedOrientationDataset
+
+        class _TaggedDS(torch.utils.data.Dataset):
+            def __init__(self, tag, n):
+                self.tag, self.n, self.last_epoch, self.last_prog = tag, n, None, None
+            def __len__(self): return self.n
+            def __getitem__(self, i): return self.tag, i
+            def set_epoch(self, e): self.last_epoch = e
+            def set_progress(self, p): self.last_prog = p
+
+        dv, dh = _TaggedDS("V", 5), _TaggedDS("H", 3)
+        mixed_ds = MixedOrientationDataset(dv, dh)
+        assert len(mixed_ds) == 10
+        tags = [mixed_ds[i][0] for i in range(len(mixed_ds))]
+        assert tags.count("V") == 5 and tags.count("H") == 5
+        mixed_ds.set_epoch(7)
+        mixed_ds.set_progress(0.4)
+        assert dv.last_epoch == 7 and dh.last_epoch == 7
+        assert dv.last_prog == 0.4 and dh.last_prog == 0.4
+
+        # Also test standalone train_crowding_tinyimagenet.py with Strategy 2 (ratio 1/2) & orientation=mixed
+        s1_ckpt = results["step1_isolated"][0]["last_ckpt"]
         standalone_out = tmp / "standalone_s2"
         train_crowding_tinyimagenet.main([
             "--model", "extended_vonenet",
@@ -490,9 +533,10 @@ def test_end_to_end_two_step_pipeline_and_eval():
             "--v4_lr", "1e-4",
             "--early_lr_ratio", "1/2",
             "--epochs_standard", "1",
+            "--save_every", "1",
             "--init_weights", s1_ckpt,
             "--root", str(crowd_root),
-            "--orientation", "vertical",
+            "--orientation", "mixed",
             "--batch", "2",
             "--num_workers", "0",
             "--device", "cpu",
@@ -502,6 +546,10 @@ def test_end_to_end_two_step_pipeline_and_eval():
             "--no_subfolder",
         ])
         assert (standalone_out / "summary.json").exists()
+        assert (standalone_out / "epoch_001.pt").exists()
+        assert (standalone_out / "best.pt").exists()
+        assert (standalone_out / "last.pt").exists()
+        assert (standalone_out / "latest.pt").exists()
         with open(standalone_out / "summary.json") as f:
             s_data = json.load(f)
         assert s_data["finetune_strategy"] == "v1_v2_v4"

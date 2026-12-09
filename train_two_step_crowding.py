@@ -42,6 +42,7 @@ import json
 import math
 import os
 import random
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from datasets_tinyimagenet import (
     build_shared_class_mapping,
     detect_split_names,
+    resolve_isolated_root,
     save_class_mapping,
     validate_splits,
 )
@@ -67,13 +69,15 @@ from models_tinyimagenet import (
 from stimuli_tinyimagenet import BatchCurriculumTransform
 from train_crowding_tinyimagenet import (
     eval_acc,
+    eval_val_dual,
     get_grad_scaler,
     make_loaders,
     resolve_data_root,
+    resolve_data_target,
     safe_torch_load,
     train_one_epoch,
 )
-from utils_tinyimagenet import device_from_arg, ensure_dir, set_seed
+from utils_tinyimagenet import device_from_arg, ensure_dir, save_training_logs, set_seed
 
 
 def get_args(argv=None):
@@ -101,14 +105,26 @@ def get_args(argv=None):
                    help="Root directory of crowding dataset for Step 2")
     p.add_argument("--crowding_scale_mode", choices=["full", "all"], default="full",
                    help="Scale filter for Step 2 crowding dataset ('full': sc1_0 only, 'all': all scales)")
+    p.add_argument("--step2_dataset_mode", choices=["static", "dynamic"], default="static",
+                   help="Step 2 train dataset mode ('static': pre-generated files; 'dynamic': on-the-fly online sampling from --raw_root)")
+    p.add_argument("--raw_root", default=None,
+                   help="Root directory of raw cutouts for Step 2 dynamic dataset (e.g. /content/really_final_dataset_split)")
+    p.add_argument("--similarity_mode", choices=["uniform", "balanced"], default="uniform",
+                   help="Flanker similarity mode for Step 2 dynamic dataset (default: uniform)")
+    p.add_argument("--bg_path", default="/content/background.png",
+                   help="Path to background template for Step 2 dynamic dataset (default: /content/background.png)")
     p.add_argument("--exclude_isolated_in_step2", action="store_true", default=False,
                    help="If set, excludes filenames containing 'isolated' or 'sp0' during Step 2 crowding training")
-    p.add_argument("--orientation", choices=["vertical", "horizontal", "vertical_angled", "horizontal_angled"], default="vertical",
-                   help="Crowding orientation subset for Step 2 (default: vertical)")
+    p.add_argument("--orientation", choices=["mixed", "vertical", "horizontal", "vertical_angled", "horizontal_angled"], default="mixed",
+                   help="Crowding orientation subset for Step 2 ('mixed' = 50%% vertical + 50%% horizontal; default: mixed)")
 
     # Step 1 hyperparameters (Isolated Object Pretraining)
-    p.add_argument("--biomimetic_mode", choices=["curriculum", "continuous_curriculum"], default="curriculum",
-                   help="Curriculum schedule used for Step 1 'biomimetic' mode (default: curriculum)")
+    p.add_argument("--biomimetic_mode", choices=["curriculum", "continuous_curriculum"], default="continuous_curriculum",
+                   help="Curriculum schedule used for Step 1 'biomimetic' mode (default: continuous_curriculum)")
+    p.add_argument("--maturation_epochs", type=int, default=80,
+                   help="Epoch at which continuous_curriculum reaches progress=1.0 (full maturity), followed by mature plateau (default: 80)")
+    p.add_argument("--step1_ckpt_type", choices=["last", "best"], default="last",
+                   help="Which Step 1 checkpoint initializes Step 2 ('last': last.pt/latest.pt, 'best': best.pt; default: last)")
     p.add_argument("--step1_lr", type=float, default=1e-3, help="Base LR for Step 1 isolated training (default: 1e-3)")
     p.add_argument("--step1_cortical_lr_scale", type=float, default=1.0,
                    help="LR scale for cortical V1/V2/V4 + adapter in Step 1 from-scratch training (default: 1.0)")
@@ -143,6 +159,8 @@ def get_args(argv=None):
                    help="Do not download ImageNet pretrained weights for ResNet-18 (useful for offline smoke tests)")
     p.add_argument("--resume", choices=["auto", "none"], default="auto")
     p.add_argument("--save_predictions", action="store_true", default=True)
+    p.add_argument("--save_every", type=int, default=10,
+                   help="Save periodic checkpoint epoch_XXX.pt every N epochs in addition to best.pt and latest.pt (0 to disable, default: 10)")
 
     # Output paths
     p.add_argument("--out_dir", default="runs_two_step_crowding", help="Top-level output directory")
@@ -194,6 +212,8 @@ def _run_training_job(
     pretrained: bool,
     resume_mode: str,
     save_predictions: bool,
+    save_every: int = 10,
+    maturation_epochs: int = 80,
     init_ckpt_path: str = None,
     metadata: dict = None,
 ) -> dict:
@@ -203,8 +223,9 @@ def _run_training_job(
     summary_path = os.path.join(run_path, "summary.json")
     best_path = os.path.join(run_path, "best.pt")
     latest_path = os.path.join(run_path, "latest.pt")
+    last_path = os.path.join(run_path, "last.pt")
 
-    if resume_mode == "auto" and os.path.exists(summary_path) and os.path.exists(best_path):
+    if resume_mode == "auto" and os.path.exists(summary_path) and (os.path.exists(last_path) or os.path.exists(best_path)):
         print(f"⏩ Already completed, skipping: {run_path}")
         with open(summary_path, "r") as f:
             return json.load(f)
@@ -225,10 +246,21 @@ def _run_training_job(
         class_to_idx = init_ckpt["class_to_idx"]
         print(f"🔑 Inherited Step 1 class mapping ({len(class_to_idx)} classes) from {init_ckpt_path}")
     else:
-        class_to_idx = build_shared_class_mapping(data_root, list(splits))
+        if isinstance(data_root, dict):
+            all_classes = set()
+            for r in data_root.values():
+                all_classes.update(build_shared_class_mapping(r, list(splits)).keys())
+            class_to_idx = {cls: i for i, cls in enumerate(sorted(all_classes))}
+        else:
+            class_to_idx = build_shared_class_mapping(data_root, list(splits))
         print(f"🔑 Built shared class mapping ({len(class_to_idx)} classes) from {data_root}")
 
-    validate_splits(data_root, list(splits))
+    if isinstance(data_root, dict):
+        for ori_name, r in data_root.items():
+            print(f"Validating splits for orientation '{ori_name}': {r}")
+            validate_splits(r, list(splits))
+    else:
+        validate_splits(data_root, list(splits))
     save_class_mapping(class_to_idx, os.path.join(run_path, "class_to_idx.json"))
     num_classes = len(class_to_idx)
 
@@ -353,7 +385,8 @@ def _run_training_job(
 
             t0 = time.time()
             if training_mode == "continuous_curriculum":
-                stage_progress = (epoch_global - 1) / max(1, total_epochs - 1)
+                eff_mat = min(maturation_epochs, total_epochs) if maturation_epochs > 0 else total_epochs
+                stage_progress = min(1.0, (epoch_global - 1) / max(1, eff_mat - 1))
             else:
                 stage_progress = (e + 1) / max(1, stage_epochs)
 
@@ -361,6 +394,10 @@ def _run_training_job(
                 batch_transform.set_progress(stage_progress)
             if hasattr(model, "set_developmental_stage"):
                 model.set_developmental_stage(stage, progress=stage_progress)
+            if hasattr(tr.dataset, "set_progress"):
+                tr.dataset.set_progress(stage_progress)
+            if hasattr(tr.dataset, "set_epoch"):
+                tr.dataset.set_epoch(epoch_global)
 
             loss, tr_acc = train_one_epoch(
                 model, tr, opt, device,
@@ -368,12 +405,19 @@ def _run_training_job(
                 batch_transform=batch_transform,
                 label_smoothing=label_smoothing,
             )
-            va_acc = eval_acc(model, va, device, use_amp=use_amp)
+            va_matched_acc, va_sharp_acc = eval_val_dual(
+                model, va, device, batch_transform=batch_transform, use_amp=use_amp
+            )
+            va_acc = va_sharp_acc
             scheduler.step()
 
             group_lrs = {g.get("name", f"g{i}"): g["lr"] for i, g in enumerate(opt.param_groups)}
             lr_display = " | ".join(f"{k}:{v:.2e}" for k, v in group_lrs.items())
-            print(f"Epoch {epoch_global:3d}/{total_epochs} | {stage:<12} | {lr_display} | Loss {loss:.4f} | Train {tr_acc:.4f} | Val {va_acc:.4f}")
+            epoch_line = (
+                f"Epoch {epoch_global:3d}/{total_epochs} | {stage:<12} | {lr_display} | "
+                f"Loss {loss:.4f} | Train {tr_acc:.4f} | ValMatched {va_matched_acc:.4f} | ValSharp {va_sharp_acc:.4f}"
+            )
+            print(epoch_line)
 
             dt = time.time() - t0
             log.append({
@@ -381,10 +425,13 @@ def _run_training_job(
                 "stage": stage,
                 "loss": loss,
                 "train_acc": tr_acc,
-                "val_acc": va_acc,
+                "val_acc": va_sharp_acc,
+                "val_matched_acc": va_matched_acc,
+                "val_sharp_acc": va_sharp_acc,
                 "lrs": group_lrs,
                 "sec": dt,
             })
+            save_training_logs(run_path, log, epoch_line=epoch_line)
 
             is_best = va_acc > best_acc
             if is_best:
@@ -410,8 +457,29 @@ def _run_training_job(
             torch.save(ckpt, latest_path)
             if is_best:
                 torch.save(ckpt, best_path)
+                print(f"⭐ New BEST: {best_path} (ValAcc: {best_acc:.4f})")
+            if save_every > 0 and (epoch_global % save_every == 0):
+                periodic_path = os.path.join(run_path, f"epoch_{epoch_global:03d}.pt")
+                periodic_ckpt = {
+                    "epoch": epoch_global,
+                    "stage": stage,
+                    "model": model_name,
+                    "state_dict": model.state_dict(),
+                    "val_acc": va_sharp_acc,
+                    "val_matched_acc": va_matched_acc,
+                    "val_sharp_acc": va_sharp_acc,
+                    "best_acc": best_acc,
+                    "args": saved_meta,
+                    "class_to_idx": class_to_idx,
+                }
+                torch.save(periodic_ckpt, periodic_path)
+                print(f"💾 Saved periodic checkpoint: {periodic_path}")
 
         cumulative_start_epoch = cumulative_end_epoch
+
+    # Persist explicit last.pt alongside latest.pt and best.pt
+    if os.path.exists(latest_path):
+        shutil.copy2(latest_path, last_path)
 
     # Final evaluation on test set
     _, _, te = make_loaders(data_root, stage="mature", class_to_idx=class_to_idx, args=loader_args,
@@ -453,16 +521,20 @@ def _run_training_job(
         with open(os.path.join(run_path, "predictions_test.json"), "w") as f:
             json.dump(formatted, f, indent=2)
 
+    best_val_matched = max([r.get("val_matched_acc", -1.0) for r in log], default=-1.0)
     summary = {
         "run_name": os.path.basename(run_path),
         "run_path": run_path,
         "best_ckpt": best_path,
+        "last_ckpt": last_path,
         "model": model_name,
         "training_mode": training_mode,
         "strategy": strategy,
         "init_ckpt_path": init_ckpt_path,
         "seed": seed,
         "best_val_acc": best_acc,
+        "best_val_sharp_acc": best_acc,
+        "best_val_matched_acc": best_val_matched,
         "test_acc": test_acc_best,
         "test_acc_best": test_acc_best,
         "test_acc_last": test_acc_last,
@@ -519,6 +591,18 @@ def write_pipeline_report(out_dir: str, step1_results: list, step2_results: list
     print(f"📄 Pipeline Report: {md_path}")
 
 
+def _resolve_step1_ckpt(run_dir: str, ckpt_type: str = "last") -> str:
+    order = ["last.pt", "latest.pt", "best.pt"] if ckpt_type == "last" else ["best.pt", "last.pt", "latest.pt"]
+    for fname in order:
+        cand = os.path.join(run_dir, fname)
+        if os.path.exists(cand):
+            return cand
+    raise FileNotFoundError(
+        f"Cannot resolve Step 1 checkpoint ({ckpt_type}) in '{run_dir}' (tried {order}). "
+        f"Run --phase step1 first or point --step1_dir to your Step 1 runs."
+    )
+
+
 def main(argv=None):
     args = get_args(argv)
     models = [normalize_model_name(m) for m in args.models]
@@ -528,6 +612,8 @@ def main(argv=None):
     is_cuda = (device.type == "cuda")
     if is_cuda:
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     use_amp = bool(args.amp and is_cuda)
 
     step1_dir = args.step1_dir or os.path.join(args.out_dir, "step1_isolated")
@@ -540,7 +626,9 @@ def main(argv=None):
     print(f"  Phase              : {args.phase}")
     print(f"  Models             : {models}")
     print(f"  Step 1 Modes       : {args.step1_modes} (biomimetic={args.biomimetic_mode})")
+    print(f"  Step 2 Init Ckpt   : {args.step1_ckpt_type}.pt")
     print(f"  Step 2 Strategies  : {args.step2_strategies} (ALWAYS standard/mature mode)")
+    print(f"  Step 2 Dataset     : {args.step2_dataset_mode} (orientation={args.orientation})")
     print(f"  Step 2 V4 LR       : {args.step2_v4_lr:.2e} | Early (V1/V2) Ratio: {args.step2_early_lr_ratio} ({args.step2_v4_lr * early_ratio:.2e})")
     print(f"  Seeds              : {args.seeds}")
     print(f"  Device / AMP       : {device} | AMP={'ON' if use_amp else 'OFF'}")
@@ -549,12 +637,11 @@ def main(argv=None):
     print("=" * 80)
 
     step1_results = []
-    step1_ckpts = {}  # (model, step1_mode, seed) -> best.pt path
+    step1_ckpts = {}  # (model, step1_mode, seed) -> last.pt (or best.pt) path
 
     # ==================== STEP 1: ISOLATED PRETRAINING ====================
     if args.phase in ("all", "step1"):
-        iso_root = Path(args.isolated_root)
-        iso_splits = detect_split_names(iso_root)
+        iso_root, iso_splits = resolve_isolated_root(args.isolated_root)
         print(f"\n📂 Step 1 Isolated Dataset: {iso_root} | splits={iso_splits}")
 
         for seed in args.seeds:
@@ -618,6 +705,8 @@ def main(argv=None):
                         pretrained=args.pretrained,
                         resume_mode=args.resume,
                         save_predictions=args.save_predictions,
+                        save_every=args.save_every,
+                        maturation_epochs=args.maturation_epochs,
                         init_ckpt_path=None,
                         metadata={
                             "phase": "step1_isolated",
@@ -628,27 +717,25 @@ def main(argv=None):
                         },
                     )
                     step1_results.append(res)
-                    step1_ckpts[(model_name, s1_mode, seed)] = res["best_ckpt"]
+                    step1_ckpts[(model_name, s1_mode, seed)] = _resolve_step1_ckpt(run_path, args.step1_ckpt_type)
     else:
         # Phase == "step2": resolve existing Step 1 checkpoints from step1_dir
         for seed in args.seeds:
             for model_name in models:
                 for s1_mode in args.step1_modes:
                     run_name = _step1_run_name(model_name, s1_mode, seed, args.v1_noise)
-                    cand = os.path.join(step1_dir, run_name, "best.pt")
-                    if not os.path.exists(cand):
-                        raise FileNotFoundError(
-                            f"Cannot run --phase step2: expected Step 1 checkpoint at '{cand}'. "
-                            f"Run --phase step1 first or point --step1_dir to your Step 1 runs."
-                        )
-                    step1_ckpts[(model_name, s1_mode, seed)] = cand
+                    step1_ckpts[(model_name, s1_mode, seed)] = _resolve_step1_ckpt(
+                        os.path.join(step1_dir, run_name), args.step1_ckpt_type
+                    )
 
     # ==================== STEP 2: CROWDING FINE-TUNING (ALWAYS STANDARD) ====================
     step2_results = []
     if args.phase in ("all", "step2"):
-        crowd_root = resolve_data_root(args.crowding_root, args.orientation)
-        crowd_splits = detect_split_names(crowd_root)
-        print(f"\n📂 Step 2 Crowding Dataset: {crowd_root} | splits={crowd_splits} | orientation={args.orientation}")
+        crowd_root = resolve_data_target(args.crowding_root, args.orientation)
+        primary_crowd_root = crowd_root["vertical"] if isinstance(crowd_root, dict) else crowd_root
+        crowd_splits = detect_split_names(primary_crowd_root)
+        ori_note = " (50% Vertical + 50% Horizontal)" if args.orientation == "mixed" else ""
+        print(f"\n📂 Step 2 Crowding Dataset: {crowd_root} | splits={crowd_splits} | orientation={args.orientation}{ori_note}")
 
         for seed in args.seeds:
             for model_name in models:
@@ -668,7 +755,10 @@ def main(argv=None):
 
                         loader_args = SimpleNamespace(
                             augmentation=args.augmentation,
-                            dataset_mode="static",
+                            dataset_mode=args.step2_dataset_mode,
+                            raw_root=args.raw_root,
+                            similarity_mode=args.similarity_mode,
+                            bg_path=args.bg_path,
                             scale_mode=args.crowding_scale_mode,
                             include_filter=None,
                             exclude_isolated=args.exclude_isolated_in_step2,
@@ -707,6 +797,7 @@ def main(argv=None):
                             pretrained=args.pretrained,
                             resume_mode=args.resume,
                             save_predictions=args.save_predictions,
+                            save_every=args.save_every,
                             init_ckpt_path=init_ckpt_path,
                             metadata={
                                 "phase": "step2_crowding",
