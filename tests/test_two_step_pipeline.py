@@ -122,7 +122,7 @@ def _ensure_torchvision_for_local_test():
         def __call__(self, x):
             return (x - self.mean) / self.std
 
-    class _ColorJitter:
+    class _NoOpTransform:
         def __init__(self, *args, **kwargs):
             pass
 
@@ -141,7 +141,10 @@ def _ensure_torchvision_for_local_test():
     tv_transforms.Compose = _Compose
     tv_transforms.ToTensor = _ToTensor
     tv_transforms.Normalize = _Normalize
-    tv_transforms.ColorJitter = _ColorJitter
+    tv_transforms.ColorJitter = _NoOpTransform
+    tv_transforms.RandomHorizontalFlip = _NoOpTransform
+    tv_transforms.RandomRotation = _NoOpTransform
+    tv_transforms.RandomAffine = _NoOpTransform
     tv_transforms.InterpolationMode = _InterpolationMode
 
     tv.models = tv_models

@@ -66,9 +66,9 @@ def get_args(argv=None):
     p.add_argument("--no_pretrained", dest="pretrained", action="store_false", default=True,
                    help="Do not download ImageNet pretrained weights for ResNet-18 backend (useful for offline smoke tests)")
 
-    # Augmentation options (Spatial transforms removed to strictly preserve crowding geometry)
-    p.add_argument("--augmentation", choices=["none", "photometric"], default="none",
-                   help="'none': 100% pure psychophysical stimulus. 'photometric': ColorJitter only (no spatial alteration).")
+    # Augmentation options (Spatial transforms are ONLY for isolated Step 1; crowding uses 'none' or 'photometric')
+    p.add_argument("--augmentation", choices=["none", "photometric", "isolated"], default="none",
+                   help="'none': 100% pure psychophysical stimulus; 'photometric': ColorJitter only; 'isolated': Flip+Rot15+Affine(0.1)+ColorJitter (isolated pretraining only).")
 
     # Training Mode & Budgets
     p.add_argument("--training_mode", choices=["curriculum", "continuous_curriculum", "standard"], default="curriculum")
@@ -209,7 +209,15 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
     split_train, split_val, split_test = splits if splits is not None else (SPLIT_TRAIN, SPLIT_VAL, SPLIT_TEST)
 
     train_transforms = []
-    if args.augmentation == "photometric":
+    if args.augmentation == "isolated":
+        # Exact proven isolated-object augmentation from train_really_new_tinyimagenet.py
+        train_transforms.extend([
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomRotation(degrees=15, fill=0),
+            transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), fill=0),
+            transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.1),
+        ])
+    elif args.augmentation == "photometric":
         # Only non-spatial photometric variation (brightness, contrast, saturation, hue)
         train_transforms.append(transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.1))
 
@@ -249,9 +257,12 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
     if getattr(args, "dataset_mode", "static") == "dynamic":
         from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset
         default_raw = data_root["vertical"] if is_mixed else data_root
-        raw_root = getattr(args, "raw_root", None) or default_raw
+        raw_root = Path(getattr(args, "raw_root", None) or default_raw)
         if str(raw_root).rstrip("/").endswith(f"/{split_train}"):
-            raw_root = Path(raw_root).parent
+            raw_root = raw_root.parent
+        # Auto-resolve double-nested unzip folders (e.g. /content/really_final_dataset_split/really_final_dataset_split)
+        if not (raw_root / split_train).exists() and (raw_root / raw_root.name / split_train).exists():
+            raw_root = raw_root / raw_root.name
         target_dir = getattr(args, "run_path", None) or args.run_dir
         manifest_dir = Path(target_dir) / "dynamic_train_manifests"
         scale_mode = getattr(args, "scale_mode", "full")
@@ -260,7 +271,7 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
                 source_root=raw_root,
                 split=split_train,
                 canvas_size=320,
-                samples_per_epoch=18000,
+                samples_per_epoch=36000,
                 orientation="vertical",
                 similarity_mode=getattr(args, "similarity_mode", "uniform"),
                 scale_mode=scale_mode,
@@ -268,13 +279,13 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
                 seed=args.seed,
                 transform=transform_train,
                 class_to_idx=class_to_idx,
-                manifest_dir=manifest_dir / "vertical",
+                manifest_dir=None,  # Unified mixed manifest is exported by MixedOrientationDataset
             )
             ds_h = DynamicCrowdingDataset(
                 source_root=raw_root,
                 split=split_train,
                 canvas_size=320,
-                samples_per_epoch=18000,
+                samples_per_epoch=36000,
                 orientation="horizontal",
                 similarity_mode=getattr(args, "similarity_mode", "uniform"),
                 scale_mode=scale_mode,
@@ -282,9 +293,16 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
                 seed=args.seed + 10000,
                 transform=transform_train,
                 class_to_idx=class_to_idx,
-                manifest_dir=manifest_dir / "horizontal",
+                manifest_dir=None,  # Unified mixed manifest is exported by MixedOrientationDataset
             )
-            ds_tr = MixedOrientationDataset(ds_v, ds_h)
+            slots_per_target = len(getattr(ds_v, "slots", [])) or 20
+            ds_tr = MixedOrientationDataset(
+                ds_v,
+                ds_h,
+                paired_canonical=True,
+                slots_per_target=slots_per_target,
+                manifest_dir=manifest_dir,
+            )
         else:
             ds_tr = DynamicCrowdingDataset(
                 source_root=raw_root,
@@ -313,7 +331,13 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
 
     num_workers = int(getattr(args, "num_workers", 4))
     pin_mem = torch.cuda.is_available()
+    is_dynamic = getattr(args, "dataset_mode", "static") == "dynamic"
     dl_extra = {"persistent_workers": True, "prefetch_factor": 4} if num_workers > 0 else {"persistent_workers": False}
+    # For dynamic datasets, disable persistent_workers on train loader so set_epoch() propagates to fresh workers each epoch
+    tr_extra = (
+        {"persistent_workers": (not is_dynamic), "prefetch_factor": 4}
+        if num_workers > 0 else {"persistent_workers": False}
+    )
 
     tr = DataLoader(
         ds_tr,
@@ -323,7 +347,7 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
         pin_memory=pin_mem,
         worker_init_fn=seed_worker if num_workers > 0 else None,
         generator=loader_generator,
-        **dl_extra,
+        **tr_extra,
     )
     va = DataLoader(ds_va, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, **dl_extra)
     te = DataLoader(ds_te, batch_size=args.batch, shuffle=False, num_workers=num_workers, pin_memory=pin_mem, **dl_extra)

@@ -148,7 +148,12 @@ def get_args(argv=None):
     p.add_argument("--opt", choices=["adamw", "sgd"], default="adamw")
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--label_smoothing", type=float, default=0.1)
-    p.add_argument("--augmentation", choices=["none", "photometric"], default="none")
+    p.add_argument("--step1_augmentation", choices=["isolated", "photometric", "none"], default="isolated",
+                   help="Step 1 isolated data augmentation ('isolated': Flip+Rot15+Affine+ColorJitter matching train_really_new_tinyimagenet.py; default: isolated)")
+    p.add_argument("--step2_augmentation", choices=["none", "photometric"], default="none",
+                   help="Step 2 crowding data augmentation (NO spatial transforms to strictly preserve crowding geometry; default: none)")
+    p.add_argument("--augmentation", choices=["none", "photometric", "isolated"], default=None,
+                   help="Optional legacy override for --step1_augmentation (if set explicitly)")
     p.add_argument("--v1_noise", choices=["on", "off"], default="on",
                    help="Toggle V1 neuronal noise for Extended VOneNet / VOneNet")
     p.add_argument("--device", default="auto")
@@ -630,7 +635,10 @@ def main(argv=None):
     print(f"  Step 2 Strategies  : {args.step2_strategies} (ALWAYS standard/mature mode)")
     print(f"  Step 2 Dataset     : {args.step2_dataset_mode} (orientation={args.orientation})")
     print(f"  Step 2 V4 LR       : {args.step2_v4_lr:.2e} | Early (V1/V2) Ratio: {args.step2_early_lr_ratio} ({args.step2_v4_lr * early_ratio:.2e})")
+    step1_aug = args.augmentation if args.augmentation is not None else args.step1_augmentation
+    step2_aug = args.step2_augmentation
     print(f"  Seeds              : {args.seeds}")
+    print(f"  Augmentation       : Step1={step1_aug} | Step2={step2_aug}")
     print(f"  Device / AMP       : {device} | AMP={'ON' if use_amp else 'OFF'}")
     print(f"  Step 1 Output Dir  : {step1_dir}")
     print(f"  Step 2 Output Dir  : {step2_dir}")
@@ -665,7 +673,7 @@ def main(argv=None):
                         stages = [("mature", args.step1_epochs_standard)]
 
                     loader_args = SimpleNamespace(
-                        augmentation=args.augmentation,
+                        augmentation=step1_aug,
                         dataset_mode="static",
                         scale_mode=args.isolated_scale_mode,
                         include_filter=args.isolated_include_filter,
@@ -754,7 +762,7 @@ def main(argv=None):
                         run_path = os.path.join(step2_dir, run_name)
 
                         loader_args = SimpleNamespace(
-                            augmentation=args.augmentation,
+                            augmentation=step2_aug,
                             dataset_mode=args.step2_dataset_mode,
                             raw_root=args.raw_root,
                             similarity_mode=args.similarity_mode,

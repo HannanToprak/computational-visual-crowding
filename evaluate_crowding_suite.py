@@ -513,6 +513,7 @@ def main():
     parser.add_argument("--crowding_dir", "--stimuli_root", default="/content/advanced_crowding_stimuli_final", dest="crowding_dir", help="Stimulus directory")
     parser.add_argument("--out_dir", "--output_dir", default="/content/drive/MyDrive/runs_finetuned_crowding/evaluation_summary", dest="out_dir", help="Output summary directory")
     parser.add_argument("--model_filter", default="*seed0*", help="Glob filter for run directories (e.g. '*seed0*')")
+    parser.add_argument("--ckpt_name", default="best.pt", help="Checkpoint filename to load per run dir (e.g. 'last.pt' or 'best.pt'; default: best.pt)")
     parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--device", default="auto")
@@ -554,7 +555,13 @@ def main():
     for d in candidate_dirs:
         if not os.path.isdir(d):
             continue
-        ckpt_path = os.path.join(d, "best.pt")
+        ckpt_path = os.path.join(d, args.ckpt_name)
+        if not os.path.exists(ckpt_path) and args.ckpt_name == "last.pt":
+            for fallback in ("latest.pt", "best.pt"):
+                fb_path = os.path.join(d, fallback)
+                if os.path.exists(fb_path):
+                    ckpt_path = fb_path
+                    break
         if os.path.exists(ckpt_path):
             basename = os.path.basename(d)
             group_key = re.sub(r"_\d{8}_\d{6}$", "", basename)
@@ -611,6 +618,8 @@ def main():
 
         dropout = ckpt.get("args", {}).get("dropout", 0.3) if isinstance(ckpt.get("args"), dict) else 0.3
         model = instantiate_model(arch_type, num_classes=len(class_to_idx), dropout=dropout)
+        if hasattr(model, "set_developmental_stage"):
+            model.set_developmental_stage("mature")
         model.load_state_dict(state_dict)
         model.to(device)
 

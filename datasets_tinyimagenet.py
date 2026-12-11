@@ -296,10 +296,30 @@ class MixedOrientationDataset(Dataset):
     """Strict 50% Vertical + 50% Horizontal combined dataset wrapper.
     Works seamlessly with both PreGeneratedCanvasDataset (static) and
     DynamicCrowdingDataset (online sampling), forwarding set_epoch/set_progress.
+
+    When `paired_canonical=True` (for DynamicCrowdingDataset where both `vertical_ds`
+    and `horizontal_ds` have identical canonical length N = num_targets * slots_per_target),
+    the epoch length stays N (e.g. 36,000) and each canonical (target, slot) pair is
+    deterministically assigned 50% Vertical / 50% Horizontal using checkerboard parity
+    `((idx // slots_per_target) + (idx % slots_per_target)) % 2`, guaranteeing exact
+    50%/50% balance per class, per spacing, and across the full epoch while keeping
+    the 25% isolated / 75% crowded ratio intact.
     """
-    def __init__(self, vertical_ds: Dataset, horizontal_ds: Dataset):
+    def __init__(
+        self,
+        vertical_ds: Dataset,
+        horizontal_ds: Dataset,
+        paired_canonical: bool = False,
+        slots_per_target: int = 20,
+        manifest_dir=None,
+    ):
         self.vertical_ds = vertical_ds
         self.horizontal_ds = horizontal_ds
+        self.paired_canonical = paired_canonical
+        self.slots_per_target = max(1, int(slots_per_target))
+        self.manifest_dir = Path(manifest_dir) if manifest_dir else None
+        if self.manifest_dir is not None:
+            self.manifest_dir.mkdir(parents=True, exist_ok=True)
         self.n_vert = len(vertical_ds)
         self.n_horiz = len(horizontal_ds)
         if self.n_vert == 0 or self.n_horiz == 0:
@@ -307,22 +327,105 @@ class MixedOrientationDataset(Dataset):
                 f"MixedOrientationDataset requires non-empty vertical and horizontal datasets "
                 f"(got vertical={self.n_vert}, horizontal={self.n_horiz})."
             )
+        if self.paired_canonical and self.n_vert != self.n_horiz:
+            raise ValueError(
+                f"paired_canonical=True requires equal dataset lengths "
+                f"(got vertical={self.n_vert}, horizontal={self.n_horiz})."
+            )
         self.n_per_ori = max(self.n_vert, self.n_horiz)
 
     def __len__(self):
+        if self.paired_canonical:
+            return self.n_vert
         return 2 * self.n_per_ori
 
     def __getitem__(self, idx):
+        if self.paired_canonical:
+            t_idx = idx // self.slots_per_target
+            s_idx = idx % self.slots_per_target
+            if (t_idx + s_idx) % 2 == 0:
+                return self.vertical_ds[idx]
+            return self.horizontal_ds[idx]
         pair_idx = idx // 2
         if idx % 2 == 0:
             return self.vertical_ds[pair_idx % self.n_vert]
         return self.horizontal_ds[pair_idx % self.n_horiz]
+
+    def _export_mixed_epoch_manifest(self, epoch: int):
+        """Export the exact 36,000-row unified mixed manifest actually presented in this epoch."""
+        if not (self.paired_canonical and self.manifest_dir is not None):
+            return
+        if not (hasattr(self.vertical_ds, "raw_targets") and hasattr(self.vertical_ds, "slots")
+                and hasattr(self.vertical_ds, "_sample_flanker")):
+            return
+        import csv
+        import random as _py_random
+
+        try:
+            from dynamic_datasets_tinyimagenet import CLASS_TO_SUPERCAT
+        except ImportError:
+            CLASS_TO_SUPERCAT = {}
+
+        manifest_file = self.manifest_dir / f"dynamic_train_manifest_epoch_{epoch:03d}.csv"
+        fieldnames = [
+            "epoch", "canonical_idx", "condition_type", "target_class", "target_image",
+            "target_supercategory", "flanker_class", "flanker_image", "scale",
+            "spacing_px", "angle_deg", "similarity", "orientation",
+        ]
+        num_slots = self.slots_per_target
+        with open(manifest_file, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for canonical_idx in range(len(self)):
+                t_idx = canonical_idx // num_slots
+                s_idx = canonical_idx % num_slots
+                sub_ds = self.vertical_ds if (t_idx + s_idx) % 2 == 0 else self.horizontal_ds
+                slot_info = sub_ds.slots[s_idx]
+                if len(slot_info) == 4:
+                    cond_type, scale, spacing, angle = slot_info
+                else:
+                    cond_type, scale, spacing = slot_info
+                    angle = 90.0 if sub_ds.orientation == "vertical" else 0.0
+
+                target_item = sub_ds.raw_targets[t_idx]
+                t_cls = target_item["cls"]
+                t_stem = target_item["stem"]
+                t_supercat = CLASS_TO_SUPERCAT.get(t_cls, "unknown")
+
+                sample_seed = sub_ds.seed + epoch * 1000003 + t_idx * 7919 + s_idx * 17
+                rng_sample = _py_random.Random(sample_seed)
+                if cond_type == "isolated":
+                    f_cls = "none"
+                    f_stem = "none"
+                    similarity = "isolated"
+                    ori_out = "isolated"
+                else:
+                    f_cls, flanker_item, similarity = sub_ds._sample_flanker(t_cls, rng_sample)
+                    f_stem = flanker_item["stem"]
+                    ori_out = sub_ds.orientation
+
+                writer.writerow({
+                    "epoch": epoch,
+                    "canonical_idx": canonical_idx,
+                    "condition_type": cond_type,
+                    "target_class": t_cls,
+                    "target_image": f"{t_stem}.png",
+                    "target_supercategory": t_supercat,
+                    "flanker_class": f_cls,
+                    "flanker_image": f"{f_stem}.png" if f_stem != "none" else "none",
+                    "scale": scale,
+                    "spacing_px": spacing,
+                    "angle_deg": angle,
+                    "similarity": similarity,
+                    "orientation": ori_out,
+                })
 
     def set_epoch(self, epoch: int):
         if hasattr(self.vertical_ds, "set_epoch"):
             self.vertical_ds.set_epoch(epoch)
         if hasattr(self.horizontal_ds, "set_epoch"):
             self.horizontal_ds.set_epoch(epoch)
+        self._export_mixed_epoch_manifest(epoch)
 
     def set_progress(self, progress: float):
         if hasattr(self.vertical_ds, "set_progress"):
