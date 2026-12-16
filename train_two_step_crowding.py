@@ -81,13 +81,13 @@ from utils_tinyimagenet import device_from_arg, ensure_dir, save_training_logs, 
 
 
 def get_args(argv=None):
-    p = argparse.ArgumentParser(description="Two-Step Cortical Crowding Training Pipeline (Extended VOneNet & CORnet-S)")
+    p = argparse.ArgumentParser(description="Two-Step Cortical Crowding Training Pipeline (Extended VOneNet, CORnet-Z & CORnet-S)")
 
     # Pipeline scope
     p.add_argument("--phase", choices=["all", "step1", "step2"], default="all",
                    help="'step1': isolated only; 'step2': crowding fine-tuning only; 'all': Step 1 -> Step 2 end-to-end")
-    p.add_argument("--models", nargs="+", choices=ALL_MODEL_CHOICES, default=["extended_vonenet", "cornet_s"],
-                   help="Models to run (default: extended_vonenet cornet_s)")
+    p.add_argument("--models", nargs="+", choices=ALL_MODEL_CHOICES, default=["extended_vonenet", "cornet_z"],
+                   help="Models to run (default: extended_vonenet cornet_z)")
     p.add_argument("--step1_modes", nargs="+", choices=["biomimetic", "standard"], default=["biomimetic", "standard"],
                    help="Step 1 training regimes (default: biomimetic standard)")
     p.add_argument("--step2_strategies", nargs="+", choices=["v4_only", "v1_v2_v4"], default=["v4_only", "v1_v2_v4"],
@@ -597,14 +597,24 @@ def write_pipeline_report(out_dir: str, step1_results: list, step2_results: list
 
 
 def _resolve_step1_ckpt(run_dir: str, ckpt_type: str = "last") -> str:
-    order = ["last.pt", "latest.pt", "best.pt"] if ckpt_type == "last" else ["best.pt", "last.pt", "latest.pt"]
-    for fname in order:
-        cand = os.path.join(run_dir, fname)
-        if os.path.exists(cand):
-            return cand
+    summary_path = os.path.join(run_dir, "summary.json")
+    last_path = os.path.join(run_dir, "last.pt")
+    best_path = os.path.join(run_dir, "best.pt")
+    if ckpt_type == "last":
+        if os.path.exists(last_path):
+            return last_path
+        if os.path.exists(summary_path) and os.path.exists(os.path.join(run_dir, "latest.pt")):
+            return os.path.join(run_dir, "latest.pt")
+        raise FileNotFoundError(
+            f"Completed Step 1 checkpoint 'last.pt' not found in '{run_dir}' "
+            f"(Step 1 may have been interrupted before finishing all epochs!). "
+            f"Resume --phase step1 first so last.pt and summary.json are created."
+        )
+    if os.path.exists(best_path) and os.path.exists(summary_path):
+        return best_path
     raise FileNotFoundError(
-        f"Cannot resolve Step 1 checkpoint ({ckpt_type}) in '{run_dir}' (tried {order}). "
-        f"Run --phase step1 first or point --step1_dir to your Step 1 runs."
+        f"Completed Step 1 checkpoint 'best.pt' (+ summary.json) not found in '{run_dir}'. "
+        f"Run/resume --phase step1 first or point --step1_dir to your completed Step 1 runs."
     )
 
 

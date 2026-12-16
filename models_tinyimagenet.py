@@ -10,7 +10,8 @@ from torchvision.models import resnet18
 # Official Sources:
 # - VOneNet: https://github.com/dicarlolab/vonenet
 #   Dapello, J., et al. (2020). Simulating a Primary Visual Cortex at the Front of CNNs Improves Robustness. NeurIPS.
-# - CORnet-S: https://github.com/dicarlolab/CORnet
+# - CORnet-S / CORnet-Z: https://github.com/dicarlolab/CORnet
+#   Kubilius, J., et al. (2018). CORnet: Modeling the Neural Mechanisms of Core Object Recognition. bioRxiv.
 #   Kubilius, J., et al. (2019). Brain-Like Object Recognition with High-Performing Shallow Recurrent ANNs. NeurIPS.
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -33,13 +34,34 @@ MODEL_ALIASES = {
     "cornet_s": "cornet_s",
     "cornet": "cornet_s",
     "cornet_s_resnet18": "cornet_s",
+    # Original standalone CORnet-S (Kubilius et al., 2019: V1->V2->V4->IT->decoder, ImageNet-1K pretrained)
+    "cornet_s_orig": "cornet_s_orig",
+    "cornet_s_original": "cornet_s_orig",
+    "cornet_s_pretrained": "cornet_s_orig",
+    "cornet_s_full": "cornet_s_orig",
+    "cornets_orig": "cornet_s_orig",
+    # CORnet-Z with shared ResNet-18 backend
+    "cornet_z": "cornet_z",
+    "cornetz": "cornet_z",
+    "cornet_z_resnet18": "cornet_z",
+    # Original standalone CORnet-Z (Kubilius et al., 2018: V1->V2->V4->IT->decoder, ImageNet-1K pretrained, no BN)
+    "cornet_z_orig": "cornet_z_orig",
+    "cornet_z_original": "cornet_z_orig",
+    "cornet_z_pretrained": "cornet_z_orig",
+    "cornet_z_full": "cornet_z_orig",
+    "cornetz_orig": "cornet_z_orig",
+    # CORnet-Z + DivisiveNorm (single-variable ablation: learnable V1 + DivisiveNorm V2/V4)
+    "cornet_z_dn": "cornet_z_dn",
+    "cornetz_dn": "cornet_z_dn",
+    "cornet_z_divisive": "cornet_z_dn",
+    "cornet_z_divisivenorm": "cornet_z_dn",
     # Baseline ResNet-18
     "baseline": "baseline",
     "baseline_resnet18": "baseline",
     "resnet18": "baseline",
 }
 
-CANONICAL_MODELS = ["extended_vonenet", "vonenet", "cornet_s", "baseline"]
+CANONICAL_MODELS = ["extended_vonenet", "vonenet", "cornet_s", "cornet_s_orig", "cornet_z", "cornet_z_orig", "cornet_z_dn", "baseline"]
 ALL_MODEL_CHOICES = list(MODEL_ALIASES.keys())
 
 
@@ -48,7 +70,15 @@ def normalize_model_name(name: str) -> str:
     key = str(name).strip().lower()
     if key in MODEL_ALIASES:
         return MODEL_ALIASES[key]
-    # Substring fallback for run folder names
+    # Substring fallback for run folder names (check most specific first!)
+    if "cornet_z_dn" in key or "cornetz_dn" in key or "cornet_z_divisive" in key:
+        return "cornet_z_dn"
+    if "cornet_z_orig" in key or "cornet_z_original" in key or "cornet_z_pretrained" in key or "cornetz_orig" in key:
+        return "cornet_z_orig"
+    if "cornet_z" in key or "cornetz" in key:
+        return "cornet_z"
+    if "cornet_s_orig" in key or "cornet_s_original" in key or "cornet_s_pretrained" in key or "cornets_orig" in key:
+        return "cornet_s_orig"
     if "cornet" in key:
         return "cornet_s"
     if "extended_vonenet" in key or "biomimetic" in key:
@@ -203,6 +233,28 @@ class V2V4Block(nn.Module):
         return self.pool(self.norm(F.relu(self.conv(x))))
 
 
+class CORnetV1OriginalBlock(nn.Module):
+    """Official CORnet-S V1 block (Kubilius et al., 2019; dicarlolab/CORnet):
+    7x7 conv (s=2) -> BN -> ReLU -> MaxPool2d(3, s=2, p=1) -> 3x3 conv (s=1) -> BN -> ReLU.
+    Outputs H/4 x W/4 with 64 channels (80x80 for 320x320 input).
+    """
+    def __init__(self, in_channels=3, out_channels=64):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=7, stride=2, padding=3, bias=False)
+        self.norm1 = nn.BatchNorm2d(out_channels)
+        self.nonlin1 = nn.ReLU(inplace=True)
+        self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.norm2 = nn.BatchNorm2d(out_channels)
+        self.nonlin2 = nn.ReLU(inplace=True)
+
+    def forward(self, x):
+        x = self.nonlin1(self.norm1(self.conv1(x)))
+        x = self.pool(x)
+        x = self.nonlin2(self.norm2(self.conv2(x)))
+        return x
+
+
 class CORnetV1Block(nn.Module):
     """Learnable CORnet-S V1 block (Kubilius et al., 2019), outputting H/2 x W/2 with 64 channels."""
     def __init__(self, in_channels=3, out_channels=64):
@@ -279,6 +331,55 @@ class CORblock_S(nn.Module):
 
             x = x + skip
             x = self.nonlin3(x)
+        return x
+
+
+class CORblock_ZOriginal(nn.Module):
+    """Official feedforward CORnet-Z block (Kubilius et al., 2018; dicarlolab/CORnet):
+    Conv2d(bias=True) -> ReLU -> MaxPool2d(3, stride=2, padding=1). No BatchNorm.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=kernel_size // 2,
+            bias=True,
+        )
+        self.nonlin = nn.ReLU(inplace=True)
+        self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = self.nonlin(x)
+        x = self.pool(x)
+        return x
+
+
+class CORblock_Z(nn.Module):
+    """Feedforward CORnet-Z cortical block (Kubilius et al., 2018), adapted with BatchNorm2d
+    for stable AMP/AdamW training alongside Extended VOneNet's DivisiveNorm."""
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, pool_k=1, use_bn=True):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=kernel_size // 2,
+            bias=not use_bn,
+        )
+        self.norm = nn.BatchNorm2d(out_channels) if use_bn else nn.Identity()
+        self.nonlin = nn.ReLU(inplace=True)
+        self.pool = nn.Identity() if pool_k <= 1 else nn.MaxPool2d(kernel_size=pool_k)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = self.norm(x)
+        x = self.nonlin(x)
+        x = self.pool(x)
         return x
 
 
@@ -412,6 +513,82 @@ class VOneNetResNet18(nn.Module):
         return self.resnet(x)
 
 
+CORNET_S_IMAGENET_URL = "https://s3.amazonaws.com/cornet-models/cornet_s-1d3f7974.pth"
+
+
+class CORnetSOriginal(nn.Module):
+    """Official standalone CORnet-S (Kubilius et al., 2019; dicarlolab/CORnet) WITHOUT ResNet-18 backend.
+    Native primate ventral-stream recurrent hierarchy with official ImageNet-1K pretrained weights:
+      - V1 : CORnetV1OriginalBlock (3 -> 64, 7x7 s=2 + MaxPool s=2 + 3x3 -> H/4 x W/4 = 80x80)
+      - V2 : CORblock_S (64 -> 128, times=2, stride=2, scale=4 -> H/8 x W/8 = 40x40)
+      - V4 : CORblock_S (128 -> 256, times=4, stride=2, scale=4 -> H/16 x W/16 = 20x20)
+      - IT : CORblock_S (256 -> 512, times=2, stride=2, scale=4 -> H/32 x W/32 = 10x10)
+      - Decoder: AdaptiveAvgPool2d(1) -> Flatten -> Dropout(p) -> Linear(512, num_classes)
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True):
+        super().__init__()
+        self.v1 = CORnetV1OriginalBlock(in_channels=3, out_channels=64)
+        self.v2 = CORblock_S(64, 128, times=2, stride=2, scale=4)
+        self.v4 = CORblock_S(128, 256, times=4, stride=2, scale=4)
+        self.it = CORblock_S(256, 512, times=2, stride=2, scale=4)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Sequential(nn.Dropout(p=dropout), nn.Linear(512, num_classes))
+
+        _init_cortical_weights(self.v1)
+        _init_cortical_weights(self.v2)
+        _init_cortical_weights(self.v4)
+        _init_cortical_weights(self.it)
+
+        if pretrained:
+            self._load_official_imagenet_weights()
+
+    def _load_official_imagenet_weights(self):
+        """Download and strictly load official DiCarlo Lab ImageNet-1K CORnet-S weights (V1/V2/V4/IT)."""
+        ckpt = torch.hub.load_state_dict_from_url(
+            CORNET_S_IMAGENET_URL,
+            map_location="cpu",
+            check_hash=False,
+        )
+        raw_sd = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        prefix_map = {
+            "V1.": "v1.",
+            "V2.": "v2.",
+            "V4.": "v4.",
+            "IT.": "it.",
+        }
+        mapped_sd = {}
+        for k, v in raw_sd.items():
+            clean_k = k[len("module."):] if k.startswith("module.") else k
+            if clean_k.startswith("decoder."):
+                continue  # Skip 1000-class ImageNet linear head
+            matched = False
+            for src_pref, dst_pref in prefix_map.items():
+                if clean_k.startswith(src_pref):
+                    mapped_sd[dst_pref + clean_k[len(src_pref):]] = v
+                    matched = True
+                    break
+            if not matched:
+                mapped_sd[clean_k] = v
+
+        missing, unexpected = self.load_state_dict(mapped_sd, strict=False)
+        non_fc_missing = [k for k in missing if not k.startswith("fc.")]
+        if unexpected or non_fc_missing:
+            raise RuntimeError(
+                f"Official CORnet-S ImageNet weight load mismatch! "
+                f"non_fc_missing={non_fc_missing[:10]}, unexpected={unexpected[:10]}"
+            )
+        print(f"✅ Loaded official DiCarlo Lab ImageNet-1K CORnet-S weights ({len(mapped_sd)} tensors into V1/V2/V4/IT).")
+
+    def forward(self, x):
+        x = self.v1(x)
+        x = self.v2(x)
+        x = self.v4(x)
+        x = self.it(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        return self.fc(x)
+
+
 class CORnetSResNet18(nn.Module):
     """CORnet-S V1-V2-V4 cortical front-end coupled with the SAME ResNet-18 backend as Extended VOneNet.
     Spatial/channel alignment matches ExtendedVOneResNet18 identically:
@@ -445,6 +622,172 @@ class CORnetSResNet18(nn.Module):
         return self.resnet(x)
 
 
+CORNET_Z_IMAGENET_URL = "https://s3.amazonaws.com/cornet-models/cornet_z-5c427c9c.pth"
+
+
+class CORnetZOriginal(nn.Module):
+    """Official standalone CORnet-Z (Kubilius et al., 2018; dicarlolab/CORnet) WITHOUT ResNet-18 backend
+    and WITHOUT BatchNorm. Official ImageNet-1K pretrained weights:
+      - V1 : CORblock_ZOriginal (3 -> 64, 7x7 s=2 + MaxPool 3x3 s=2 -> H/4 x W/4 = 80x80)
+      - V2 : CORblock_ZOriginal (64 -> 128, 3x3 s=1 + MaxPool 3x3 s=2 -> H/8 x W/8 = 40x40)
+      - V4 : CORblock_ZOriginal (128 -> 256, 3x3 s=1 + MaxPool 3x3 s=2 -> H/16 x W/16 = 20x20)
+      - IT : CORblock_ZOriginal (256 -> 512, 3x3 s=1 + MaxPool 3x3 s=2 -> H/32 x W/32 = 10x10)
+      - Decoder: AdaptiveAvgPool2d(1) -> Flatten -> Dropout(p) -> Linear(512, num_classes)
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True):
+        super().__init__()
+        self.v1 = CORblock_ZOriginal(3, 64, kernel_size=7, stride=2)
+        self.v2 = CORblock_ZOriginal(64, 128, kernel_size=3, stride=1)
+        self.v4 = CORblock_ZOriginal(128, 256, kernel_size=3, stride=1)
+        self.it = CORblock_ZOriginal(256, 512, kernel_size=3, stride=1)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Sequential(nn.Dropout(p=dropout), nn.Linear(512, num_classes))
+
+        _init_cortical_weights(self.v1)
+        _init_cortical_weights(self.v2)
+        _init_cortical_weights(self.v4)
+        _init_cortical_weights(self.it)
+
+        if pretrained:
+            self._load_official_imagenet_weights()
+
+    def _load_official_imagenet_weights(self):
+        """Download and strictly load official DiCarlo Lab ImageNet-1K CORnet-Z weights (V1/V2/V4/IT)."""
+        ckpt = torch.hub.load_state_dict_from_url(
+            CORNET_Z_IMAGENET_URL,
+            map_location="cpu",
+            check_hash=False,
+        )
+        raw_sd = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        prefix_map = {
+            "V1.": "v1.",
+            "V2.": "v2.",
+            "V4.": "v4.",
+            "IT.": "it.",
+        }
+        mapped_sd = {}
+        for k, v in raw_sd.items():
+            clean_k = k[len("module."):] if k.startswith("module.") else k
+            if clean_k.startswith("decoder."):
+                continue  # Skip 1000-class ImageNet linear head
+            matched = False
+            for src_pref, dst_pref in prefix_map.items():
+                if clean_k.startswith(src_pref):
+                    mapped_sd[dst_pref + clean_k[len(src_pref):]] = v
+                    matched = True
+                    break
+            if not matched:
+                mapped_sd[clean_k] = v
+
+        missing, unexpected = self.load_state_dict(mapped_sd, strict=False)
+        non_fc_missing = [k for k in missing if not k.startswith("fc.")]
+        if unexpected or non_fc_missing:
+            raise RuntimeError(
+                f"Official CORnet-Z ImageNet weight load mismatch! "
+                f"non_fc_missing={non_fc_missing[:10]}, unexpected={unexpected[:10]}"
+            )
+        print(f"✅ Loaded official DiCarlo Lab ImageNet-1K CORnet-Z weights ({len(mapped_sd)} tensors into V1/V2/V4/IT).")
+
+    def forward(self, x):
+        x = self.v1(x)
+        x = self.v2(x)
+        x = self.v4(x)
+        x = self.it(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        return self.fc(x)
+
+
+class CORnetZResNet18(nn.Module):
+    """CORnet-Z V1-V2-V4 feedforward cortical front-end coupled with the SAME pretrained ResNet-18
+    backend as Extended VOneNet.
+    Spatial & channel alignment matches ExtendedVOneResNet18 identically:
+      - V1: CORblock_Z (3 -> 64, 7x7 conv, stride 2, pool_k=1 -> H/2 x W/2)
+      - V2: CORblock_Z (64 -> 128, 3x3 conv, stride 1, pool_k=2 -> H/4 x W/4)
+      - V4: CORblock_Z (128 -> 256, 3x3 conv, stride 1, pool_k=1 -> H/4 x W/4)
+      - Adapter: 1x1 Conv (256 -> 64) + BatchNorm2d(64) + ReLU
+      - Backend: BaselineResNet18(skip_head=True) (identical pretrained ResNet-18 layers 1-4 + GAP + FC)
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True, use_bn=True):
+        super().__init__()
+        self.v1 = CORblock_Z(3, 64, kernel_size=7, stride=2, pool_k=1, use_bn=use_bn)
+        self.v2 = CORblock_Z(64, 128, kernel_size=3, stride=1, pool_k=2, use_bn=use_bn)
+        self.v4 = CORblock_Z(128, 256, kernel_size=3, stride=1, pool_k=1, use_bn=use_bn)
+        self.adapter = nn.Conv2d(256, 64, kernel_size=1)
+        self.adapter_bn = nn.BatchNorm2d(64)
+
+        _init_cortical_weights(self.v1)
+        _init_cortical_weights(self.v2)
+        _init_cortical_weights(self.v4)
+        _init_cortical_weights(self.adapter)
+        _init_cortical_weights(self.adapter_bn)
+
+        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True, pretrained=pretrained)
+
+    def forward(self, x):
+        x = self.v1(x)
+        x = self.v2(x)
+        x = self.v4(x)
+        x = F.relu(self.adapter_bn(self.adapter(x)))
+        return self.resnet(x)
+
+
+class CORnetZDivisiveNormResNet18(nn.Module):
+    """Single-variable mechanistic ablation (B4): CORnet-Z + Divisive Normalization.
+    Holds V1 IDENTICAL to CORnetZResNet18 (learnable 7x7 Conv+BN+ReLU) while replacing
+    V2 and V4 BatchNorm2d with the EXACT same V2V4Block + DivisiveNorm (gamma: 0.2 -> 0.8)
+    used in ExtendedVOneResNet18.
+      - V1: CORblock_Z (3 -> 64, 7x7 conv, stride 2, BN+ReLU -> H/2 x W/2)
+      - V2: V2V4Block (64 -> 128, 3x3 conv, ReLU + DivisiveNorm + MaxPool2d(2) -> H/4 x W/4)
+      - V4: V2V4Block (128 -> 256, 3x3 conv, ReLU + DivisiveNorm -> H/4 x W/4)
+      - Adapter: 1x1 Conv (256 -> 64) + BatchNorm2d(64) + ReLU
+      - Backend: BaselineResNet18(skip_head=True) (identical pretrained ResNet-18 layers 1-4 + GAP + FC)
+    """
+    def __init__(self, num_classes=50, dropout=0.0, pretrained=True):
+        super().__init__()
+        self.v1 = CORblock_Z(3, 64, kernel_size=7, stride=2, pool_k=1, use_bn=True)
+        self.v2 = V2V4Block(64, 128, pool_k=2, gamma=0.2)
+        self.v4 = V2V4Block(128, 256, pool_k=1, gamma=0.2)
+        self.adapter = nn.Conv2d(256, 64, kernel_size=1)
+        self.adapter_bn = nn.BatchNorm2d(64)
+
+        _init_cortical_weights(self.v1)
+        _init_cortical_weights(self.v2)
+        _init_cortical_weights(self.v4)
+        _init_cortical_weights(self.adapter)
+        _init_cortical_weights(self.adapter_bn)
+
+        self.resnet = BaselineResNet18(num_classes=num_classes, dropout=dropout, skip_head=True, pretrained=pretrained)
+
+    def set_developmental_stage(self, stage: str, progress: float = 0.0):
+        """Identical GABAergic cortical inhibition maturation schedule as ExtendedVOneResNet18."""
+        self.v2.set_pool_k(2)
+        self.v4.set_pool_k(1)
+        if stage == "developing":
+            self.v2.set_gamma(0.35); self.v4.set_gamma(0.35)
+        elif stage == "early":
+            self.v2.set_gamma(0.2); self.v4.set_gamma(0.2)
+        elif stage == "intermediate":
+            self.v2.set_gamma(0.5); self.v4.set_gamma(0.5)
+        elif stage == "continuous":
+            p = min(max(float(progress), 0.0), 1.0)
+            gamma = 0.2 + 0.6 * p
+            self.v2.set_gamma(gamma); self.v4.set_gamma(gamma)
+        else:  # mature / adult
+            self.v2.set_gamma(0.8); self.v4.set_gamma(0.8)
+
+    def set_gamma(self, gamma: float):
+        self.v2.set_gamma(gamma)
+        self.v4.set_gamma(gamma)
+
+    def forward(self, x):
+        x = self.v1(x)
+        x = self.v2(x)
+        x = self.v4(x)
+        x = F.relu(self.adapter_bn(self.adapter(x)))
+        return self.resnet(x)
+
+
 # Backward-compatible class aliases
 VOneResNet18 = ExtendedVOneResNet18
 PureVOneResNet18 = VOneNetResNet18
@@ -464,6 +807,14 @@ def build_model(model_name: str, num_classes: int = 50, dropout: float = 0.0,
         return VOneNetResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained, v1_noise=noise_on)
     elif canon == "cornet_s":
         return CORnetSResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    elif canon == "cornet_s_orig":
+        return CORnetSOriginal(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    elif canon == "cornet_z":
+        return CORnetZResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    elif canon == "cornet_z_orig":
+        return CORnetZOriginal(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
+    elif canon == "cornet_z_dn":
+        return CORnetZDivisiveNormResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
     elif canon == "baseline":
         return BaselineResNet18(num_classes=num_classes, dropout=dropout, pretrained=pretrained)
     raise ValueError(f"Unsupported canonical model: {canon}")
@@ -486,14 +837,18 @@ def set_frozen_modules_eval(model: nn.Module):
         if isinstance(module, nn.BatchNorm2d):
             if module.weight is None or not module.weight.requires_grad:
                 module.eval()
+    fc_mod = None
     try:
         backend = get_backend_module(model)
         if hasattr(backend, "fc"):
-            fc_params = list(backend.fc.parameters())
-            if fc_params and not any(p.requires_grad for p in fc_params):
-                backend.fc.eval()
+            fc_mod = backend.fc
     except AttributeError:
-        pass
+        if hasattr(model, "fc"):
+            fc_mod = model.fc
+    if fc_mod is not None:
+        fc_params = list(fc_mod.parameters())
+        if fc_params and not any(p.requires_grad for p in fc_params):
+            fc_mod.eval()
 
 
 def configure_training_strategy(
@@ -520,10 +875,63 @@ def configure_training_strategy(
         layer_summary: dict with per-layer trainable/frozen parameter counts and LRs
     """
     canon = normalize_model_name(model_name)
-    backend = get_backend_module(model)
     param_groups = []
 
-    if strategy in ("default", "step1_isolated"):
+    if strategy in ("default", "step1_isolated") and canon in ("cornet_s_orig", "cornet_z_orig"):
+        # Standalone ImageNet-1K pretrained CORnet-S / CORnet-Z (V1 -> V2 -> V4 -> IT -> decoder/fc).
+        # Mirrors BaselineResNet18 unfreeze_level semantics:
+        #   - 'none'/'fc': only decoder fc (base_lr)
+        #   - 'layer4'   : IT (base_lr * backbone_lr_scale) + fc (base_lr)
+        #   - 'layer34'  : V4 + IT (base_lr * backbone_lr_scale) + fc (base_lr)
+        #   - 'full'     : V1 (0.2x), V2 (0.5x), V4 (1.0x), IT (1.0x) * base_lr * backbone_lr_scale + fc (base_lr)
+        for p in model.parameters():
+            p.requires_grad = False
+        for p in model.fc.parameters():
+            p.requires_grad = True
+        param_groups.append({
+            "name": "fc",
+            "params": list(model.fc.parameters()),
+            "lr": base_lr,
+            "weight_decay": weight_decay,
+        })
+        if unfreeze_level in ("layer4", "layer34", "full"):
+            for p in model.it.parameters():
+                p.requires_grad = True
+            param_groups.append({
+                "name": "it",
+                "params": list(model.it.parameters()),
+                "lr": base_lr * backbone_lr_scale,
+                "weight_decay": weight_decay,
+            })
+        if unfreeze_level in ("layer34", "full"):
+            for p in model.v4.parameters():
+                p.requires_grad = True
+            param_groups.append({
+                "name": "v4",
+                "params": list(model.v4.parameters()),
+                "lr": base_lr * backbone_lr_scale,
+                "weight_decay": weight_decay * 0.5 if unfreeze_level == "full" else weight_decay,
+            })
+        if unfreeze_level == "full":
+            for p in model.v2.parameters():
+                p.requires_grad = True
+            param_groups.append({
+                "name": "v2",
+                "params": list(model.v2.parameters()),
+                "lr": base_lr * backbone_lr_scale * 0.5,
+                "weight_decay": weight_decay * 0.2,
+            })
+            for p in model.v1.parameters():
+                p.requires_grad = True
+            param_groups.append({
+                "name": "v1",
+                "params": list(model.v1.parameters()),
+                "lr": base_lr * backbone_lr_scale * 0.2,
+                "weight_decay": weight_decay * 0.2,
+            })
+
+    elif strategy in ("default", "step1_isolated"):
+        backend = get_backend_module(model)
         # Start by freezing everything in backend except fc
         for name, param in backend.named_parameters():
             param.requires_grad = name.startswith("fc")
@@ -576,7 +984,7 @@ def configure_training_strategy(
                 "lr": cortical_lr,
                 "weight_decay": weight_decay,
             })
-        elif canon == "cornet_s":
+        elif canon in ("cornet_s", "cornet_z", "cornet_z_dn"):
             # V1, V2, V4, adapter, adapter_bn all trainable in Step 1 / default
             for mod in (model.v1, model.v2, model.v4, model.adapter, model.adapter_bn):
                 for p in mod.parameters():
@@ -654,7 +1062,7 @@ def configure_training_strategy(
     elif strategy == "v4_only":
         if not hasattr(model, "v4"):
             raise ValueError(
-                f"Strategy 'v4_only' requires a model with a V4 block (extended_vonenet or cornet_s), "
+                f"Strategy 'v4_only' requires a model with a V4 block (extended_vonenet, cornet_z, or cornet_s), "
                 f"got '{canon}'."
             )
         # Freeze ALL parameters across the entire model (v1, v2, adapter, adapter_bn, resnet, fc)
@@ -673,7 +1081,7 @@ def configure_training_strategy(
     elif strategy == "v1_v2_v4":
         if not (hasattr(model, "v1") and hasattr(model, "v2") and hasattr(model, "v4")):
             raise ValueError(
-                f"Strategy 'v1_v2_v4' requires a model with V1, V2, and V4 blocks (extended_vonenet or cornet_s), "
+                f"Strategy 'v1_v2_v4' requires a model with V1, V2, and V4 blocks (extended_vonenet, cornet_z, or cornet_s), "
                 f"got '{canon}'."
             )
         ratio = parse_ratio(early_lr_ratio)
@@ -703,7 +1111,7 @@ def configure_training_strategy(
             "weight_decay": weight_decay,
         })
 
-        # V1: stays fixed Gabor in Extended VOneNet; trained at early_lr in CORnet-S
+        # V1: stays fixed Gabor in Extended VOneNet; trained at early_lr in CORnet-Z / CORnet-S
         if isinstance(model.v1, VOneBlock):
             for p in model.v1.parameters():
                 p.requires_grad = False
@@ -736,6 +1144,7 @@ def summarize_trainable_layers(model: nn.Module, param_groups: list) -> dict:
         ("v1", getattr(model, "v1", None)),
         ("v2", getattr(model, "v2", None)),
         ("v4", getattr(model, "v4", None)),
+        ("it", getattr(model, "it", None)),
         ("adapter", getattr(model, "adapter", None)),
         ("adapter_bn", getattr(model, "adapter_bn", None)),
     ]
@@ -769,7 +1178,17 @@ def summarize_trainable_layers(model: nn.Module, param_groups: list) -> dict:
                 "lrs": lrs,
             }
     except AttributeError:
-        pass
+        if hasattr(model, "fc"):
+            fc_params = list(model.fc.parameters())
+            n_total = sum(p.numel() for p in fc_params)
+            n_train = sum(p.numel() for p in fc_params if p.requires_grad)
+            lrs = sorted({param_to_lr[id(p)] for p in fc_params if id(p) in param_to_lr})
+            sections["fc"] = {
+                "trainable_params": n_train,
+                "frozen_params": n_total - n_train,
+                "total_params": n_total,
+                "lrs": lrs,
+            }
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

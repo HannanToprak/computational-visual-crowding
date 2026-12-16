@@ -101,7 +101,7 @@ def instantiate_model(model_name, num_classes=50, dropout=0.3):
 
 @torch.no_grad()
 def evaluate_model_on_manifest(model, loader, device):
-    """Runs batch inference and returns per-sample prediction details including class and confidence."""
+    """Runs batch inference and returns per-sample prediction details including class, probabilities, top-5, and entropy."""
     model.eval()
     results = {}
     for imgs, labels, idxs in loader:
@@ -111,17 +111,34 @@ def evaluate_model_on_manifest(model, loader, device):
         probs = torch.softmax(logits, dim=-1)
         confs, preds = torch.max(probs, dim=-1)
 
+        # True-class probability, top-5 predictions, and Shannon entropy
+        true_probs = probs.gather(1, labels.view(-1, 1)).squeeze(1)
+        k = min(5, probs.shape[-1])
+        top5_p, top5_i = torch.topk(probs, k=k, dim=-1)
+        entropies = -(probs * torch.clamp(probs, min=1e-12).log()).sum(dim=-1)
+
         corrects = (preds == labels).cpu().numpy().tolist()
-        preds = preds.cpu().numpy().tolist()
-        confs = confs.cpu().numpy().tolist()
+        preds_list = preds.cpu().numpy().tolist()
+        confs_list = confs.cpu().numpy().tolist()
+        true_probs_list = true_probs.cpu().numpy().tolist()
+        entropies_list = entropies.cpu().numpy().tolist()
+        top5_p_list = top5_p.cpu().numpy().tolist()
+        top5_i_list = top5_i.cpu().numpy().tolist()
         labels_list = labels.cpu().numpy().tolist()
-        idxs = idxs.numpy().tolist()
-        for idx, corr, pred, conf, true_lbl in zip(idxs, corrects, preds, confs, labels_list):
+        idxs_list = idxs.numpy().tolist()
+        for idx, corr, pred, conf, true_lbl, t_prob, ent, t5_i, t5_p in zip(
+            idxs_list, corrects, preds_list, confs_list, labels_list,
+            true_probs_list, entropies_list, top5_i_list, top5_p_list
+        ):
             results[idx] = {
                 "correct": bool(corr),
                 "predicted_label": int(pred),
                 "true_label": int(true_lbl),
-                "confidence": float(conf)
+                "confidence": float(conf),
+                "true_class_prob": float(t_prob),
+                "entropy": float(ent),
+                "top5_labels": [int(x) for x in t5_i],
+                "top5_probs": [float(x) for x in t5_p],
             }
     return results
 
@@ -241,9 +258,15 @@ def analyze_model_results(dataset_samples, results_dict):
 
     anisotropy_index = calc_cai(vert_crowd_mean, horiz_crowd_mean)
 
-    # Similarity Cost (Dissimilar - Similar)
+    # Similarity Cost (Dissimilar - Similar); fall back to by_condition if similarity_mode column used non-standard labels
     sim_acc = acc_by_sim.get("similar", 0.0)
     dissim_acc = acc_by_sim.get("dissimilar", 0.0)
+    if dissim_acc == 0.0:
+        sim_cond_vals = [v for k, v in acc_by_cond.items() if "ecc0" in k and "_similar" in k and "dissimilar" not in k]
+        dis_cond_vals = [v for k, v in acc_by_cond.items() if "ecc0" in k and "dissimilar" in k]
+        if sim_cond_vals and dis_cond_vals:
+            sim_acc = float(np.mean(sim_cond_vals))
+            dissim_acc = float(np.mean(dis_cond_vals))
     sim_interference = dissim_acc - sim_acc
 
     # Pop-out Effect: Popout Grayscale Acc - Standard Random Acc per orientation
@@ -452,12 +475,12 @@ def discover_or_synthesize_manifest(crowd_dir):
             elif "cross4" in cond_name.lower():
                 f_mode = "cross4"
                 
-            # Infer similarity mode
+            # Infer similarity mode (check 'dissimilar' BEFORE 'similar'!)
             s_mode = "none"
-            if "similar" in cond_name.lower():
-                s_mode = "similar"
-            elif "dissimilar" in cond_name.lower():
+            if "dissimilar" in cond_name.lower():
                 s_mode = "dissimilar"
+            elif "similar" in cond_name.lower():
+                s_mode = "similar"
             elif "random" in cond_name.lower():
                 s_mode = "random"
                 
@@ -642,27 +665,35 @@ def main():
         print(f"  • Pop-out Gain (Cross): {summary['popout_cross_gain']*100:+6.2f}%")
         print(f"  • Similarity Cost    : {summary['similarity_interference']*100:+6.2f}% (Dissim - Sim)")
 
-        # Export detailed sample predictions
+        # Export detailed sample predictions (including true-class prob, top-5 probs, entropy)
         idx_to_class = {v: k for k, v in class_to_idx.items()}
         formatted_predictions = []
         for idx, (img_path, label, meta) in enumerate(dataset.samples):
             res = results_dict.get(idx, {})
-            formatted_predictions.append({
+            t5_lbls = res.get("top5_labels", [])
+            t5_probs = res.get("top5_probs", [])
+            entry = {
                 "sample_idx": idx,
                 "image_path": str(img_path),
                 "condition": meta.get("condition", "unknown"),
                 "spacing_px": meta.get("spacing_px", 0),
+                "flanker_class": meta.get("flanker_class", ""),
                 "true_class_idx": res.get("true_label", int(label)),
                 "true_class_name": idx_to_class.get(res.get("true_label", int(label)), str(label)),
                 "predicted_class_idx": res.get("predicted_label", -1),
                 "predicted_class_name": idx_to_class.get(res.get("predicted_label", -1), "unknown"),
                 "confidence": round(float(res.get("confidence", 0.0)), 4),
-                "is_correct": bool(res.get("correct", False))
-            })
+                "true_class_prob": round(float(res.get("true_class_prob", 0.0)), 4),
+                "entropy": round(float(res.get("entropy", 0.0)), 4),
+                "top5_classes": [idx_to_class.get(i, str(i)) for i in t5_lbls],
+                "top5_probs": [round(float(p), 4) for p in t5_probs],
+                "is_correct": bool(res.get("correct", False)),
+            }
+            formatted_predictions.append(entry)
 
         preds_file = out_dir / f"predictions_{run_name}.json"
         with open(preds_file, "w", encoding="utf-8") as f:
-            json.dump(formatted_predictions, f, indent=2)
+            json.dump(formatted_predictions, f, separators=(",", ":"))
         print(f"  • Predictions Saved  : {preds_file.name} ({len(formatted_predictions)} samples)")
 
     # Save full JSON results

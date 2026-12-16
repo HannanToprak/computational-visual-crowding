@@ -158,7 +158,11 @@ def _ensure_torchvision_for_local_test():
 USED_SHIM = _ensure_torchvision_for_local_test()
 
 from models_tinyimagenet import (  # noqa: E402
+    CORnetSOriginal,
     CORnetSResNet18,
+    CORnetZDivisiveNormResNet18,
+    CORnetZOriginal,
+    CORnetZResNet18,
     ExtendedVOneResNet18,
     VOneNetResNet18,
     build_model,
@@ -183,10 +187,12 @@ def test_syntax_all_scripts():
         "evaluate_crowding_suite.py",
         "eval_cross_orientation.py",
         "eval_suite_tinyimagenet_c.py",
+        "eval_corruptions_two_step.py",
+        "analyze_representations_two_step.py",
     ]
     for fname in py_files:
         py_compile.compile(str(REPO_ROOT / fname), doraise=True)
-    print("✅ [1/6] Syntax compilation passed for all 9 repository Python files.")
+    print(f"✅ [1/6] Syntax compilation passed for all {len(py_files)} repository Python files.")
 
 
 def test_naming_and_architecture_alignment():
@@ -196,6 +202,16 @@ def test_naming_and_architecture_alignment():
     assert normalize_model_name("vonenet") == "vonenet"
     assert normalize_model_name("cornet") == "cornet_s"
     assert normalize_model_name("cornet_s") == "cornet_s"
+    assert normalize_model_name("cornet_s_orig") == "cornet_s_orig"
+    assert normalize_model_name("cornet_s_orig_step1_standard_seed0") == "cornet_s_orig"
+    assert normalize_model_name("cornet_z") == "cornet_z"
+    assert normalize_model_name("cornet_z_orig") == "cornet_z_orig"
+    assert normalize_model_name("cornet_z_orig_step1_standard_seed0") == "cornet_z_orig"
+    assert normalize_model_name("cornetz") == "cornet_z"
+    assert normalize_model_name("cornet_z_dn") == "cornet_z_dn"
+    assert normalize_model_name("cornet_z_dn_step1_biomimetic_seed0") == "cornet_z_dn"
+    assert normalize_model_name("cornet_z_step1_biomimetic_seed0") == "cornet_z"
+    assert normalize_model_name("cornet_s_step1_biomimetic_seed0") == "cornet_s"
     assert normalize_model_name("baseline") == "baseline"
 
     assert abs(parse_ratio("1/2") - 0.5) < 1e-12
@@ -205,22 +221,32 @@ def test_naming_and_architecture_alignment():
     x = torch.randn(2, 3, 64, 64)
     ext = build_model("extended_vonenet", num_classes=5, dropout=0.3, pretrained=False)
     cor = build_model("cornet_s", num_classes=5, dropout=0.3, pretrained=False)
+    cor_orig = build_model("cornet_s_orig", num_classes=5, dropout=0.3, pretrained=False)
+    corz = build_model("cornet_z", num_classes=5, dropout=0.3, pretrained=False)
+    corz_orig = build_model("cornet_z_orig", num_classes=5, dropout=0.3, pretrained=False)
+    corz_dn = build_model("cornet_z_dn", num_classes=5, dropout=0.3, pretrained=False)
     vone = build_model("vonenet", num_classes=5, dropout=0.3, pretrained=False)
     base = build_model("baseline", num_classes=5, dropout=0.3, pretrained=False)
 
     assert isinstance(ext, ExtendedVOneResNet18)
     assert isinstance(cor, CORnetSResNet18)
+    assert isinstance(cor_orig, CORnetSOriginal)
+    assert isinstance(corz, CORnetZResNet18)
+    assert isinstance(corz_orig, CORnetZOriginal)
+    assert isinstance(corz_dn, CORnetZDivisiveNormResNet18)
     assert isinstance(vone, VOneNetResNet18)
 
     # Verify identical spatial & channel interface entering shared ResNet-18 backend
     with torch.no_grad():
         ext_feat = torch.relu(ext.adapter_bn(ext.adapter(ext.v4(ext.v2(ext.v1(x))))))
         cor_feat = torch.relu(cor.adapter_bn(cor.adapter(cor.v4(cor.v2(cor.v1(x))))))
-        assert ext_feat.shape == cor_feat.shape == (2, 64, 16, 16), (
-            f"Backend input mismatch: ext={ext_feat.shape} vs cor={cor_feat.shape}"
+        corz_feat = torch.relu(corz.adapter_bn(corz.adapter(corz.v4(corz.v2(corz.v1(x))))))
+        corz_dn_feat = torch.relu(corz_dn.adapter_bn(corz_dn.adapter(corz_dn.v4(corz_dn.v2(corz_dn.v1(x))))))
+        assert ext_feat.shape == cor_feat.shape == corz_feat.shape == corz_dn_feat.shape == (2, 64, 16, 16), (
+            f"Backend input mismatch: ext={ext_feat.shape} vs cor={cor_feat.shape} vs corz={corz_feat.shape} vs corz_dn={corz_dn_feat.shape}"
         )
 
-        for name, m in [("extended_vonenet", ext), ("cornet_s", cor), ("vonenet", vone), ("baseline", base)]:
+        for name, m in [("extended_vonenet", ext), ("cornet_s", cor), ("cornet_s_orig", cor_orig), ("cornet_z", corz), ("cornet_z_orig", corz_orig), ("cornet_z_dn", corz_dn), ("vonenet", vone), ("baseline", base)]:
             out = m(x)
             assert out.shape == (2, 5), f"{name} bad output shape: {out.shape}"
 
@@ -245,7 +271,7 @@ def test_strategy1_v4_only_invariants():
     y = torch.tensor([0, 1, 2, 3])
     ce = nn.CrossEntropyLoss()
 
-    for m_name in ["extended_vonenet", "cornet_s"]:
+    for m_name in ["extended_vonenet", "cornet_s", "cornet_z", "cornet_z_dn"]:
         model = build_model(m_name, num_classes=5, dropout=0.3, pretrained=False)
         param_groups, summary = configure_training_strategy(
             model=model,
@@ -279,7 +305,40 @@ def test_strategy1_v4_only_invariants():
         changed = _changed_prefixes(before, after)
         assert changed == {"v4"}, f"Strategy 1 ({m_name}): expected ONLY {{'v4'}} to change, got {changed}"
 
-    print("✅ [3/6] Strategy 1 (v4_only) strict weight & BN freezing invariant passed for Extended VOneNet & CORnet-S.")
+    # Also verify standalone original CORnet-S & CORnet-Z (cornet_s_orig, cornet_z_orig)
+    for orig_name in ["cornet_s_orig", "cornet_z_orig"]:
+        for ulevel, exp_changed in [
+            ("layer4", {"it", "fc"}),
+            ("layer34", {"v4", "it", "fc"}),
+            ("full", {"v1", "v2", "v4", "it", "fc"}),
+        ]:
+            m_orig = build_model(orig_name, num_classes=5, dropout=0.3, pretrained=False)
+            pgs, _ = configure_training_strategy(
+                model=m_orig, model_name=orig_name, strategy="step1_isolated",
+                base_lr=1e-3, backbone_lr_scale=0.01, unfreeze_level=ulevel,
+            )
+            opt = torch.optim.AdamW(pgs)
+            before = _snapshot_state(m_orig)
+            m_orig.train(); set_frozen_modules_eval(m_orig)
+            opt.zero_grad(); ce(m_orig(x), y).backward(); opt.step()
+            changed = _changed_prefixes(before, _snapshot_state(m_orig))
+            assert changed == exp_changed, f"{orig_name} Step 1 ({ulevel}): expected {exp_changed}, got {changed}"
+
+        for s2_strat, exp_changed in [("v4_only", {"v4"}), ("v1_v2_v4", {"v1", "v2", "v4"})]:
+            m_orig = build_model(orig_name, num_classes=5, dropout=0.3, pretrained=False)
+            pgs, _ = configure_training_strategy(
+                model=m_orig, model_name=orig_name, strategy=s2_strat,
+                v4_lr=1e-4, early_lr_ratio="1/3",
+            )
+            opt = torch.optim.AdamW(pgs)
+            before = _snapshot_state(m_orig)
+            m_orig.train(); set_frozen_modules_eval(m_orig)
+            assert not m_orig.fc.training, f"{orig_name} frozen fc dropout must be in eval mode!"
+            opt.zero_grad(); ce(m_orig(x), y).backward(); opt.step()
+            changed = _changed_prefixes(before, _snapshot_state(m_orig))
+            assert changed == exp_changed, f"{orig_name} Step 2 ({s2_strat}): expected {exp_changed}, got {changed}"
+
+    print("✅ [3/6] Strategy 1 (v4_only) & cornet_s_orig / cornet_z_orig strict weight & BN freezing invariant passed.")
 
 
 def test_strategy2_v1_v2_v4_invariants():
@@ -292,32 +351,33 @@ def test_strategy2_v1_v2_v4_invariants():
         v4_lr = 1.5e-4
         expected_early_lr = v4_lr * ratio_val
 
-        # --- CORnet-S: V1, V2, V4 all trainable; V1 & V2 at ratio * v4_lr ---
-        cor = build_model("cornet_s", num_classes=5, dropout=0.3, pretrained=False)
-        pgs, summary = configure_training_strategy(
-            model=cor,
-            model_name="cornet_s",
-            strategy="v1_v2_v4",
-            v4_lr=v4_lr,
-            early_lr_ratio=ratio_str,
-        )
-        by_name = {g["name"]: g for g in pgs}
-        assert set(by_name.keys()) == {"v1", "v2", "v4"}
-        assert abs(by_name["v4"]["lr"] - v4_lr) < 1e-12
-        assert abs(by_name["v2"]["lr"] - expected_early_lr) < 1e-12
-        assert abs(by_name["v1"]["lr"] - expected_early_lr) < 1e-12
-        for frozen_sec in ["adapter", "adapter_bn", "resnet_backbone", "resnet_fc"]:
-            assert summary["sections"][frozen_sec]["trainable_params"] == 0
+        # --- CORnet-S & CORnet-Z: V1, V2, V4 all trainable; V1 & V2 at ratio * v4_lr ---
+        for cor_name in ["cornet_s", "cornet_z", "cornet_z_dn"]:
+            cor = build_model(cor_name, num_classes=5, dropout=0.3, pretrained=False)
+            pgs, summary = configure_training_strategy(
+                model=cor,
+                model_name=cor_name,
+                strategy="v1_v2_v4",
+                v4_lr=v4_lr,
+                early_lr_ratio=ratio_str,
+            )
+            by_name = {g["name"]: g for g in pgs}
+            assert set(by_name.keys()) == {"v1", "v2", "v4"}
+            assert abs(by_name["v4"]["lr"] - v4_lr) < 1e-12
+            assert abs(by_name["v2"]["lr"] - expected_early_lr) < 1e-12
+            assert abs(by_name["v1"]["lr"] - expected_early_lr) < 1e-12
+            for frozen_sec in ["adapter", "adapter_bn", "resnet_backbone", "resnet_fc"]:
+                assert summary["sections"][frozen_sec]["trainable_params"] == 0
 
-        opt = torch.optim.AdamW(pgs)
-        before = _snapshot_state(cor)
-        cor.train()
-        set_frozen_modules_eval(cor)
-        opt.zero_grad()
-        ce(cor(x), y).backward()
-        opt.step()
-        changed = _changed_prefixes(before, _snapshot_state(cor))
-        assert changed == {"v1", "v2", "v4"}, f"CORnet-S Strategy 2 ({ratio_str}): expected v1/v2/v4, got {changed}"
+            opt = torch.optim.AdamW(pgs)
+            before = _snapshot_state(cor)
+            cor.train()
+            set_frozen_modules_eval(cor)
+            opt.zero_grad()
+            ce(cor(x), y).backward()
+            opt.step()
+            changed = _changed_prefixes(before, _snapshot_state(cor))
+            assert changed == {"v1", "v2", "v4"}, f"{cor_name} Strategy 2 ({ratio_str}): expected v1/v2/v4, got {changed}"
 
         # --- Extended VOneNet: V2, V4 trainable; V1 fixed Gabor stays frozen; V2 at ratio * v4_lr ---
         ext = build_model("extended_vonenet", num_classes=5, dropout=0.3, pretrained=False)
@@ -435,7 +495,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
 
         results = train_two_step_crowding.main([
             "--phase", "all",
-            "--models", "extended_vonenet", "cornet_s",
+            "--models", "extended_vonenet", "cornet_z", "cornet_s",
             "--step1_modes", "biomimetic", "standard",
             "--step2_strategies", "v4_only", "v1_v2_v4",
             "--isolated_root", str(iso_root),
@@ -458,8 +518,8 @@ def test_end_to_end_two_step_pipeline_and_eval():
             "--out_dir", str(out_dir),
         ])
 
-        assert len(results["step1_isolated"]) == 4, f"Expected 4 Step 1 runs, got {len(results['step1_isolated'])}"
-        assert len(results["step2_crowding"]) == 8, f"Expected 8 Step 2 runs, got {len(results['step2_crowding'])}"
+        assert len(results["step1_isolated"]) == 6, f"Expected 6 Step 1 runs, got {len(results['step1_isolated'])}"
+        assert len(results["step2_crowding"]) == 12, f"Expected 12 Step 2 runs, got {len(results['step2_crowding'])}"
         assert (out_dir / "pipeline_summary.json").exists()
         assert (out_dir / "PIPELINE_REPORT.md").exists()
 
@@ -482,7 +542,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
                         f"Frozen key '{k}' mutated in Step 2 run '{r2['run_name']}'!"
                     )
 
-        # Verify evaluate_crowding_suite discovers and evaluates all 8 Step 2 checkpoints!
+        # Verify evaluate_crowding_suite discovers and evaluates all 12 Step 2 checkpoints!
         orig_argv = sys.argv
         try:
             sys.argv = [
@@ -491,6 +551,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
                 "--crowding_dir", str(eval_stim_root),
                 "--out_dir", str(eval_out),
                 "--model_filter", "*seed0*",
+                "--ckpt_name", "last.pt",
                 "--batch_size", "4",
                 "--num_workers", "0",
                 "--device", "cpu",
@@ -503,7 +564,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
         assert eval_json.exists()
         with open(eval_json) as f:
             eval_data = json.load(f)
-        assert len(eval_data) == 8, f"Expected evaluate_crowding_suite to evaluate all 8 runs, got {len(eval_data)}"
+        assert len(eval_data) == 12, f"Expected evaluate_crowding_suite to evaluate all 12 runs, got {len(eval_data)}"
 
         # Verify MixedOrientationDataset exact 50%/50% ratio even with unequal lengths + set_epoch forwarding
         from datasets_tinyimagenet import MixedOrientationDataset
@@ -558,7 +619,7 @@ def test_end_to_end_two_step_pipeline_and_eval():
         assert s_data["finetune_strategy"] == "v1_v2_v4"
         assert abs(s_data["early_lr_ratio"] - 0.5) < 1e-12
 
-    print("✅ [6/6] Full end-to-end Two-Step pipeline (4 Step-1 + 8 Step-2 runs) + evaluate_crowding_suite passed!")
+    print("✅ [6/6] Full end-to-end Two-Step pipeline (6 Step-1 + 12 Step-2 runs) + evaluate_crowding_suite passed!")
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ def get_args(argv=None):
         "--model",
         choices=ALL_MODEL_CHOICES,
         default="extended_vonenet",
-        help="Model architecture: extended_vonenet (formerly biomimetic_vone_resnet18), vonenet (formerly pure_vone_resnet18), cornet_s, baseline",
+        help="Model architecture: extended_vonenet (formerly biomimetic_vone_resnet18), vonenet (formerly pure_vone_resnet18), cornet_z, cornet_s, baseline",
     )
     p.add_argument("--root", default="/content/crowding_trainval_dataset", help="Root directory containing crowding dataset")
     p.add_argument(
