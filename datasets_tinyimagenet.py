@@ -434,6 +434,66 @@ class MixedOrientationDataset(Dataset):
             self.horizontal_ds.set_progress(progress)
 
 
+class IsolatedOnlyDynamicWrapper(Dataset):
+    """Step-matched 100%-isolated wrapper around `DynamicCrowdingDataset` for the
+    Continued-Isolated Causal Control (RQ1 Experiment 1).
+
+    Preserves the exact canonical epoch length (`len(base_ds)`, e.g. 36,000 samples/epoch
+    = 1,800 targets x 20 slots -> 45,000 gradient steps across 40 epochs at batch=32) and
+    exact rendering pipeline (background, scale, centering, transforms), while routing
+    100% of slots exclusively to `cond_type == 'isolated'` slots (0% flankers).
+    """
+    def __init__(self, base_ds: Dataset, manifest_dir=None):
+        self.base_ds = base_ds
+        self.manifest_dir = Path(manifest_dir) if manifest_dir is not None else None
+        slots = getattr(base_ds, "slots", None)
+        if not slots:
+            raise RuntimeError(
+                "IsolatedOnlyDynamicWrapper requires a DynamicCrowdingDataset with a non-empty `.slots` attribute."
+            )
+        self.slots_per_target = len(slots)
+        self.iso_slot_indices = [
+            i for i, s in enumerate(slots)
+            if isinstance(s, (tuple, list)) and len(s) > 0 and str(s[0]).lower() == "isolated"
+        ]
+        if not self.iso_slot_indices:
+            raise RuntimeError(
+                f"No 'isolated' slots found in base_ds.slots ({slots[:5]}...); cannot build 100%-isolated control."
+            )
+        self._info_written = False
+
+    def __len__(self):
+        return len(self.base_ds)
+
+    def __getitem__(self, idx):
+        t_idx = idx // self.slots_per_target
+        s_idx = idx % self.slots_per_target
+        mapped_slot = self.iso_slot_indices[s_idx % len(self.iso_slot_indices)]
+        mapped_idx = t_idx * self.slots_per_target + mapped_slot
+        return self.base_ds[mapped_idx]
+
+    def set_epoch(self, epoch: int):
+        if hasattr(self.base_ds, "set_epoch"):
+            self.base_ds.set_epoch(epoch)
+        if self.manifest_dir is not None and not self._info_written:
+            self.manifest_dir.mkdir(parents=True, exist_ok=True)
+            info = {
+                "control_mode": "continued_isolated_only",
+                "samples_per_epoch": len(self),
+                "slots_per_target": self.slots_per_target,
+                "isolated_slot_indices": self.iso_slot_indices,
+                "flanker_fraction": 0.0,
+                "isolated_fraction": 1.0,
+            }
+            with open(self.manifest_dir / "isolated_control_info.json", "w") as f:
+                json.dump(info, f, indent=2)
+            self._info_written = True
+
+    def set_progress(self, progress: float):
+        if hasattr(self.base_ds, "set_progress"):
+            self.base_ds.set_progress(progress)
+
+
 # --- Dynamic On-The-Fly Crowding Dataset Export (optional module) ---
 try:
     from dynamic_datasets_tinyimagenet import DynamicCrowdingDataset

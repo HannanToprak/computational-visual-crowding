@@ -622,6 +622,81 @@ def test_end_to_end_two_step_pipeline_and_eval():
     print("✅ [6/6] Full end-to-end Two-Step pipeline (6 Step-1 + 12 Step-2 runs) + evaluate_crowding_suite passed!")
 
 
+def test_step2_continued_isolated_control():
+    """Verify RQ1 Experiment 1 Continued-Isolated Causal Control:
+      - IsolatedOnlyDynamicWrapper preserves exact epoch length (step-matched), routes 100% of
+        slots exclusively to 'isolated' slots (0% flankers), and forwards set_epoch/set_progress.
+      - _step2_run_name(..., isolated_only=True) produces distinct 'isocontrol' run names.
+      - Combining --step2_isolated_only with --exclude_isolated_in_step2 raises ValueError.
+    """
+    from datasets_tinyimagenet import IsolatedOnlyDynamicWrapper
+    import train_two_step_crowding
+
+    class _FakeDynamicDS:
+        def __init__(self, n_targets=5):
+            # 20 slots matching DynamicCrowdingDataset (5 isolated + 15 crowded)
+            self.slots = (
+                [("isolated", 1.0, 0)] * 5
+                + [("crowded", 1.0, 64)] * 5
+                + [("crowded", 1.0, 96)] * 5
+                + [("crowded", 1.0, 128)] * 5
+            )
+            self.n_targets = n_targets
+            self.last_epoch = None
+            self.last_progress = None
+
+        def __len__(self):
+            return self.n_targets * len(self.slots)
+
+        def __getitem__(self, idx):
+            t_idx = idx // len(self.slots)
+            s_idx = idx % len(self.slots)
+            return self.slots[s_idx][0], t_idx, s_idx
+
+        def set_epoch(self, ep):
+            self.last_epoch = ep
+
+        def set_progress(self, p):
+            self.last_progress = p
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        base = _FakeDynamicDS(n_targets=5)
+        wrapped = IsolatedOnlyDynamicWrapper(base, manifest_dir=tmp / "manifests")
+        assert len(wrapped) == len(base) == 100, f"Expected exact step-matched len 100, got {len(wrapped)}"
+        seen_conds = set()
+        seen_targets = []
+        for i in range(len(wrapped)):
+            cond, t_idx, s_idx = wrapped[i]
+            seen_conds.add(cond)
+            seen_targets.append(t_idx)
+            assert s_idx in (0, 1, 2, 3, 4), f"Unexpected non-isolated slot {s_idx}"
+        assert seen_conds == {"isolated"}, f"Expected 100% isolated, got {seen_conds}"
+        assert all(seen_targets.count(t) == 20 for t in range(5)), "Each target must appear 20 times/epoch"
+
+        wrapped.set_epoch(3)
+        wrapped.set_progress(1.0)
+        assert base.last_epoch == 3 and base.last_progress == 1.0
+        info_path = tmp / "manifests" / "isolated_control_info.json"
+        assert info_path.exists()
+        info = json.loads(info_path.read_text())
+        assert info["flanker_fraction"] == 0.0 and info["isolated_fraction"] == 1.0
+        assert info["samples_per_epoch"] == 100
+
+    # Verify distinct naming & mutual-exclusion guard
+    rn_crowd = train_two_step_crowding._step2_run_name("extended_vonenet", "biomimetic", "v4_only", 1/3, "mixed", 0, "on", isolated_only=False)
+    rn_iso = train_two_step_crowding._step2_run_name("extended_vonenet", "biomimetic", "v4_only", 1/3, "mixed", 0, "on", isolated_only=True)
+    assert "_std_mixed_" in rn_crowd and "_std_isocontrol_" in rn_iso and rn_crowd != rn_iso
+
+    try:
+        train_two_step_crowding.main(["--phase", "step2", "--step2_isolated_only", "--exclude_isolated_in_step2", "--device", "cpu"])
+        raise AssertionError("Expected ValueError for mutually exclusive flags!")
+    except ValueError:
+        pass
+
+    print("✅ [7/7] Step 2 Continued-Isolated Causal Control (IsolatedOnlyDynamicWrapper + naming + CLI guards) passed!")
+
+
 if __name__ == "__main__":
     print(f"Running Two-Step Cortical Crowding test suite (torchvision_shim={USED_SHIM})...")
     test_syntax_all_scripts()
@@ -630,4 +705,5 @@ if __name__ == "__main__":
     test_strategy2_v1_v2_v4_invariants()
     test_standard_mode_enforcement_in_crowding_script()
     test_end_to_end_two_step_pipeline_and_eval()
+    test_step2_continued_isolated_control()
     print("\n🎉 ALL TESTS PASSED SUCCESSFULLY!")

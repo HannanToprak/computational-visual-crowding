@@ -115,6 +115,8 @@ def get_args(argv=None):
                    help="Path to background template for Step 2 dynamic dataset (default: /content/background.png)")
     p.add_argument("--exclude_isolated_in_step2", action="store_true", default=False,
                    help="If set, excludes filenames containing 'isolated' or 'sp0' during Step 2 crowding training")
+    p.add_argument("--step2_isolated_only", action="store_true", default=False,
+                   help="Continued-isolated causal control for Step 2 (RQ1 Exp. 1): identical init, frozen layers, LR, epochs, and 36,000 samples/epoch step count, but 100%% isolated targets (0%% flankers)")
     p.add_argument("--orientation", choices=["mixed", "vertical", "horizontal", "vertical_angled", "horizontal_angled"], default="mixed",
                    help="Crowding orientation subset for Step 2 ('mixed' = 50%% vertical + 50%% horizontal; default: mixed)")
 
@@ -181,13 +183,14 @@ def _step1_run_name(model_name: str, step1_mode: str, seed: int, v1_noise: str) 
 
 
 def _step2_run_name(model_name: str, step1_mode: str, strategy: str, early_ratio: float,
-                    orientation: str, seed: int, v1_noise: str) -> str:
+                    orientation: str, seed: int, v1_noise: str, isolated_only: bool = False) -> str:
     if strategy == "v4_only":
         strat_tag = "s2v4only"
     else:
         strat_tag = f"s2v1v2v4_r{early_ratio:.2f}"
     noise_tag = f"_noise{v1_noise}" if model_name in ("extended_vonenet", "vonenet") else ""
-    return f"{model_name}_s1{step1_mode}_{strat_tag}_std_{orientation}_seed{seed}{noise_tag}"
+    cond_tag = "isocontrol" if isolated_only else orientation
+    return f"{model_name}_s1{step1_mode}_{strat_tag}_std_{cond_tag}_seed{seed}{noise_tag}"
 
 
 def _run_training_job(
@@ -631,8 +634,12 @@ def main(argv=None):
         torch.backends.cudnn.allow_tf32 = True
     use_amp = bool(args.amp and is_cuda)
 
+    if args.step2_isolated_only and args.exclude_isolated_in_step2:
+        raise ValueError("Cannot combine --step2_isolated_only with --exclude_isolated_in_step2!")
+
     step1_dir = args.step1_dir or os.path.join(args.out_dir, "step1_isolated")
-    step2_dir = args.step2_dir or os.path.join(args.out_dir, "step2_crowding")
+    default_step2_sub = "step2_continued_isolated_control" if args.step2_isolated_only else "step2_crowding"
+    step2_dir = args.step2_dir or os.path.join(args.out_dir, default_step2_sub)
     ensure_dir(args.out_dir)
 
     print("=" * 80)
@@ -643,6 +650,8 @@ def main(argv=None):
     print(f"  Step 1 Modes       : {args.step1_modes} (biomimetic={args.biomimetic_mode})")
     print(f"  Step 2 Init Ckpt   : {args.step1_ckpt_type}.pt")
     print(f"  Step 2 Strategies  : {args.step2_strategies} (ALWAYS standard/mature mode)")
+    if args.step2_isolated_only:
+        print(f"  Step 2 Control     : CONTINUED ISOLATED CONTROL (100% isolated, 0% flankers, step-matched!)")
     print(f"  Step 2 Dataset     : {args.step2_dataset_mode} (orientation={args.orientation})")
     print(f"  Step 2 V4 LR       : {args.step2_v4_lr:.2e} | Early (V1/V2) Ratio: {args.step2_early_lr_ratio} ({args.step2_v4_lr * early_ratio:.2e})")
     step1_aug = args.augmentation if args.augmentation is not None else args.step1_augmentation
@@ -768,6 +777,7 @@ def main(argv=None):
                             orientation=args.orientation,
                             seed=seed,
                             v1_noise=args.v1_noise,
+                            isolated_only=args.step2_isolated_only,
                         )
                         run_path = os.path.join(step2_dir, run_name)
 
@@ -780,6 +790,7 @@ def main(argv=None):
                             scale_mode=args.crowding_scale_mode,
                             include_filter=None,
                             exclude_isolated=args.exclude_isolated_in_step2,
+                            isolated_only=args.step2_isolated_only,
                             batch=args.batch,
                             num_workers=args.num_workers,
                             seed=seed,
@@ -788,7 +799,8 @@ def main(argv=None):
                             run_path=run_path,
                         )
 
-                        print(f"\n{'#'*80}\n# STEP 2 (CROWDING — STANDARD): {run_name}\n#   Init: {init_ckpt_path}\n{'#'*80}")
+                        s2_hdr = "CONTINUED ISOLATED CONTROL — 100% ISOLATED" if args.step2_isolated_only else "CROWDING — STANDARD"
+                        print(f"\n{'#'*80}\n# STEP 2 ({s2_hdr}): {run_name}\n#   Init: {init_ckpt_path}\n{'#'*80}")
                         res = _run_training_job(
                             run_path=run_path,
                             model_name=model_name,
@@ -818,10 +830,11 @@ def main(argv=None):
                             save_every=args.save_every,
                             init_ckpt_path=init_ckpt_path,
                             metadata={
-                                "phase": "step2_crowding",
+                                "phase": "step2_continued_isolated_control" if args.step2_isolated_only else "step2_crowding",
                                 "step1_mode": s1_mode,
                                 "step2_strategy": strategy,
-                                "orientation": args.orientation,
+                                "step2_isolated_only": args.step2_isolated_only,
+                                "orientation": "isocontrol" if args.step2_isolated_only else args.orientation,
                                 "v4_lr": args.step2_v4_lr,
                                 "early_lr_ratio": early_ratio if strategy == "v1_v2_v4" else None,
                                 "early_lr": (args.step2_v4_lr * early_ratio) if strategy == "v1_v2_v4" else None,

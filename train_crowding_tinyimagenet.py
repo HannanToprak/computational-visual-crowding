@@ -13,6 +13,7 @@ from torchvision import transforms
 from torch.optim.lr_scheduler import LambdaLR
 
 from datasets_tinyimagenet import (
+    IsolatedOnlyDynamicWrapper,
     PreGeneratedCanvasDataset,
     MixedOrientationDataset,
     build_shared_class_mapping,
@@ -231,27 +232,30 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
     ])
 
     include_filter = getattr(args, "include_filter", None)
+    isolated_only = bool(getattr(args, "isolated_only", False))
     exclude_filter = ["isolated", "sp0"] if getattr(args, "exclude_isolated", False) else None
     scale_filter = "sc1_0" if getattr(args, "scale_mode", "full") == "full" else None
     is_mixed = isinstance(data_root, dict)
 
-    def _make_static_split(split_name, transform):
+    def _make_static_split(split_name, transform, split_include_filter=None, split_exclude_filter=None):
+        inc = include_filter if split_include_filter is None else split_include_filter
+        exc = exclude_filter if split_exclude_filter is None else split_exclude_filter
         if is_mixed:
             ds_v = PreGeneratedCanvasDataset(
                 root=data_root["vertical"], split=split_name, transform=transform,
                 class_to_idx=class_to_idx, scale_filter=scale_filter,
-                include_filter=include_filter, exclude_filter=exclude_filter,
+                include_filter=inc, exclude_filter=exc,
             )
             ds_h = PreGeneratedCanvasDataset(
                 root=data_root["horizontal"], split=split_name, transform=transform,
                 class_to_idx=class_to_idx, scale_filter=scale_filter,
-                include_filter=include_filter, exclude_filter=exclude_filter,
+                include_filter=inc, exclude_filter=exc,
             )
             return MixedOrientationDataset(ds_v, ds_h)
         return PreGeneratedCanvasDataset(
             root=data_root, split=split_name, transform=transform,
             class_to_idx=class_to_idx, scale_filter=scale_filter,
-            include_filter=include_filter, exclude_filter=exclude_filter,
+            include_filter=inc, exclude_filter=exc,
         )
 
     if getattr(args, "dataset_mode", "static") == "dynamic":
@@ -266,7 +270,25 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
         target_dir = getattr(args, "run_path", None) or args.run_dir
         manifest_dir = Path(target_dir) / "dynamic_train_manifests"
         scale_mode = getattr(args, "scale_mode", "full")
-        if is_mixed or getattr(args, "orientation", None) == "mixed":
+        if isolated_only:
+            # Continued-Isolated Causal Control: exact 36,000 samples/epoch step count, 100% isolated (0% flankers)
+            base_iso = DynamicCrowdingDataset(
+                source_root=raw_root,
+                split=split_train,
+                canvas_size=320,
+                samples_per_epoch=36000,
+                orientation="vertical",
+                similarity_mode=getattr(args, "similarity_mode", "uniform"),
+                scale_mode=scale_mode,
+                bg_path=getattr(args, "bg_path", None),
+                seed=args.seed,
+                transform=transform_train,
+                class_to_idx=class_to_idx,
+                manifest_dir=None,
+            )
+            ds_tr = IsolatedOnlyDynamicWrapper(base_iso, manifest_dir=manifest_dir)
+            print(f"🧪 [CONTINUED ISOLATED CONTROL] Wrapped DynamicCrowdingDataset: {len(ds_tr)} samples/epoch (100% isolated, 0% flankers)")
+        elif is_mixed or getattr(args, "orientation", None) == "mixed":
             ds_v = DynamicCrowdingDataset(
                 source_root=raw_root,
                 split=split_train,
@@ -319,7 +341,11 @@ def make_loaders(data_root, stage: str, class_to_idx: dict, args, loader_generat
                 manifest_dir=manifest_dir,
             )
     else:
-        ds_tr = _make_static_split(split_train, transform_train)
+        if isolated_only:
+            ds_tr = _make_static_split(split_train, transform_train, split_include_filter=["isolated", "sp0"], split_exclude_filter=[])
+            print(f"🧪 [CONTINUED ISOLATED CONTROL] Static train split filtered to 100% isolated ({len(ds_tr)} samples)")
+        else:
+            ds_tr = _make_static_split(split_train, transform_train)
 
     ds_va = _make_static_split(split_val, transform_val)
     ds_te = _make_static_split(split_test, transform_val)
